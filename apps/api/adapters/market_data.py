@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import csv
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from io import StringIO
+import json
 import threading
 import time
 
@@ -176,9 +179,61 @@ def _fund_nav_history(
     return rows
 
 
+def _eastmoney_us_history(security: dict, start: date, end: date) -> list[tuple[str, Decimal]]:
+    code = security["code"]
+    for market in (105, 106, 107):  # Nasdaq, NYSE, NYSE American
+        response = requests.get(
+            "https://push2his.eastmoney.com/api/qt/stock/kline/get",
+            params={
+                "secid": f"{market}.{code}", "klt": "101", "fqt": "0",
+                "beg": start.strftime("%Y%m%d"), "end": end.strftime("%Y%m%d"),
+                "fields1": "f1,f2,f3,f4,f5,f6", "fields2": "f51,f52,f53,f54,f55,f56",
+            },
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"},
+            timeout=(3, 8),
+        )
+        response.raise_for_status()
+        series = response.json().get("data") or {}
+        if series.get("code") != code or series.get("market") != market:
+            continue
+        return [
+            (day, Decimal(close))
+            for day, _, close, *_ in (row.split(",") for row in series.get("klines") or [])
+            if start.isoformat() <= day <= end.isoformat()
+        ]
+    return []
+
+
+def _sina_us_history(security: dict, start: date, end: date) -> list[tuple[str, Decimal]]:
+    code = security["code"]
+    response = requests.get(
+        f"https://stock.finance.sina.com.cn/usstock/api/jsonp.php/var%20{code}=/US_MinKService.getDailyK",
+        params={"symbol": code, "___qn": "3"},
+        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"},
+        timeout=(3, 8),
+    )
+    response.raise_for_status()
+    _, marker, body = response.text.partition(f"var {code}=(")
+    if not marker:
+        return []
+    return [(row["d"], Decimal(row["c"])) for row in json.loads(body.rsplit(");", 1)[0])
+            if start.isoformat() <= row["d"] <= end.isoformat()]
+
+
 def fetch_historical_prices(security: dict, start: date, end: date) -> int:
     rows: list[tuple[str, Decimal]] = []
     source = "akshare"
+    if security["market"] == "US":
+        end = min(end, us_closed_through())
+        if start > end:
+            return 0
+        for provider, fetch in (("eastmoney-us", _eastmoney_us_history), ("sina-us", _sina_us_history)):
+            try:
+                rows = fetch(security, start, end)
+            except (requests.RequestException, ValueError, KeyError, ArithmeticError):
+                continue
+            if rows:
+                return _upsert_prices(security["id"], rows, provider)
     if security["market"] == "FUND":
         try:
             rows = _fund_nav_history(security["code"], start, end)
@@ -204,8 +259,11 @@ def fetch_historical_prices(security: dict, start: date, end: date) -> int:
     return _upsert_prices(security["id"], rows, source)
 
 
-def ensure_price_history(securities: list[dict], start: date, end: date) -> None:
+def ensure_price_history(securities: list[dict], start: date, end: date) -> list[str]:
+    if settings.offline_mode:
+        return []
     storage.ensure_database()
+    errors = []
     fetch_start = start - timedelta(days=10)
     expected_last_day = _latest_weekday(end)
     for security in securities:
@@ -219,18 +277,17 @@ def ensure_price_history(securities: list[dict], start: date, end: date) -> None
             ).fetchone()
         first_day = date.fromisoformat(row["first_day"]) if row["first_day"] else None
         last_day = date.fromisoformat(row["last_day"]) if row["last_day"] else None
-        fund_recent_enough = (
-            security.get("asset_type") == "MUTUAL_FUND"
-            and last_day is not None
-            and last_day >= end - timedelta(days=7)
-        )
-        if not fund_recent_enough and (
+        if (
             first_day is None
             or first_day > start
             or last_day is None
             or last_day < expected_last_day
         ):
-            fetch_historical_prices(security, fetch_start, end)
+            try:
+                fetch_historical_prices(security, fetch_start, end)
+            except MarketDataError as exc:
+                errors.append(str(exc))
+    return errors
 
 
 def get_cached_price(security_id: int, day: date | str) -> Decimal | None:
@@ -365,9 +422,33 @@ def _upsert_rates(currency: str, rows: list[tuple[str, Decimal]], source: str) -
     return len(rows)
 
 
+def _ecb_rate_history(currency: str, start: date, end: date) -> list[tuple[str, Decimal]]:
+    response = requests.get(
+        f"https://data-api.ecb.europa.eu/service/data/EXR/D.{currency}+CNY.EUR.SP00.A",
+        params={"startPeriod": start.isoformat(), "endPeriod": end.isoformat(), "format": "csvdata"},
+        timeout=(3, 8),
+    )
+    response.raise_for_status()
+    series = {currency: {}, "CNY": {}}
+    for row in csv.DictReader(StringIO(response.text.lstrip("\ufeff"))):
+        code, day, rate = row["CURRENCY"], row["TIME_PERIOD"], row["OBS_VALUE"]
+        if code in series and rate and start.isoformat() <= day <= end.isoformat():
+            value = Decimal(rate)
+            if value.is_finite() and value > 0:
+                series[code][day] = value
+    return [(day, series["CNY"][day] / rate) for day, rate in series[currency].items()
+            if day in series["CNY"]]
+
+
 def fetch_historical_rates(currency: str, start: date, end: date) -> int:
     if currency == "CNY":
         return 0
+    try:
+        rows = _ecb_rate_history(currency, start, end)
+    except (requests.RequestException, ValueError, KeyError, ArithmeticError):
+        rows = []
+    if rows:
+        return _upsert_rates(currency, rows, "ecb-reference")
     import yfinance as yf
 
     ticker = "CNY=X" if currency == "USD" else "HKDCNY=X"
@@ -394,8 +475,11 @@ def fetch_historical_rates(currency: str, start: date, end: date) -> int:
     return _upsert_rates(currency, rows, "yfinance")
 
 
-def ensure_rate_history(currencies: set[str], start: date, end: date) -> None:
+def ensure_rate_history(currencies: set[str], start: date, end: date) -> list[str]:
+    if settings.offline_mode:
+        return []
     storage.ensure_database()
+    errors = []
     expected_last_day = _latest_weekday(end)
     for currency in currencies - {"CNY"}:
         with storage.get_connection() as conn:
@@ -414,7 +498,11 @@ def ensure_rate_history(currencies: set[str], start: date, end: date) -> None:
             or last_day is None
             or last_day < expected_last_day
         ):
-            fetch_historical_rates(currency, start, end)
+            try:
+                fetch_historical_rates(currency, start, end)
+            except MarketDataError as exc:
+                errors.append(str(exc))
+    return errors
 
 
 def get_cached_rate(currency: str, day: date | str) -> Decimal | None:

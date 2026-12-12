@@ -2,12 +2,15 @@ import threading
 import unittest
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import requests
 
 from apps.api.adapters import fetcher, market_data
+from apps.api.repositories import storage
 from apps.api.services import market_refresh
 
 
@@ -37,7 +40,10 @@ class MarketRefreshTests(unittest.TestCase):
 
         initial = {"status": "idle", "phase": None, "warnings": [], "finished_at": None}
         with (
+            TemporaryDirectory() as tmp,
+            patch.object(storage, "DB_FILE", Path(tmp) / "test.db"),
             patch.object(market_refresh, "_state", initial),
+            patch.object(market_refresh, "_last_finished", float("-inf")),
             patch.object(market_refresh, "_run", side_effect=refresh) as worker,
             patch.object(market_refresh.valuation, "latest_current_valuation", return_value=None),
         ):
@@ -50,6 +56,22 @@ class MarketRefreshTests(unittest.TestCase):
                 release.set()
                 self.assertTrue(finished.wait(timeout=2))
             self.assertEqual(market_refresh.status()["status"], "ok")
+            self.assertEqual(market_refresh.start(if_stale=True)["status"], "ok")
+            worker.assert_called_once()
+
+    def test_ecb_cross_rate_uses_same_date_reference_rates(self):
+        response = SimpleNamespace(
+            text=(
+                "CURRENCY,TIME_PERIOD,OBS_VALUE\n"
+                "CNY,2026-11-23,8.1\n"
+                "USD,2026-11-23,1.2\n"
+                "CNY,2026-11-24,8.2\n"
+            ),
+            raise_for_status=lambda: None,
+        )
+        with patch.object(market_data.requests, "get", return_value=response):
+            rows = market_data._ecb_rate_history("USD", date(2026, 11, 23), date(2026, 11, 24))
+        self.assertEqual(rows, [("2026-11-23", Decimal("6.75"))])
 
     def test_sina_us_quote_retains_new_york_session_date(self):
         fields = [""] * 27

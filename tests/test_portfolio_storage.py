@@ -530,6 +530,35 @@ class PortfolioTestCase(unittest.TestCase):
         self.assertEqual(snapshot["status"], "incomplete")
         self.assertIn("缺少", snapshot["error_message"])
 
+    def test_backfill_keeps_complete_days_and_retries_missing_closes(self):
+        security_id = ledger.create_security("A", "600001", "测试股票")
+        ledger.record_trade(security_id, "2026-01-02", "BUY", 10, 100)
+        self.seed_price(security_id, "2026-01-02", 100)
+        self.seed_price(security_id, "2026-01-05", 110)
+        self.seed_price(security_id, "2026-01-06", 120)
+        self.seed_price(security_id, "2026-01-07", 140)
+        fund_id = ledger.create_security("FUND", "000001", "测试基金")
+        ledger.record_trade(fund_id, "2026-01-02", "BUY", 1, 10)
+        self.seed_price(fund_id, "2026-01-02", 10)
+        self.seed_price(fund_id, "2026-01-05", 11)
+        begin, end = date(2026, 1, 2), date(2026, 1, 7)
+
+        with patch.object(market_data, "fetch_historical_prices", side_effect=market_data.MarketDataError("测试来源暂不可用")):
+            result = valuation.backfill_snapshots(begin, end)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["completed"], 2)
+        with storage.get_connection() as conn:
+            self.assertEqual([tuple(row) for row in conn.execute(
+                "SELECT snapshot_date, status FROM daily_portfolio_snapshots ORDER BY snapshot_date"
+            )], [("2026-01-02", "ok"), ("2026-01-05", "ok"), ("2026-01-06", "incomplete")])
+
+        self.seed_price(fund_id, "2026-01-06", 12)
+        self.seed_price(fund_id, "2026-01-07", 13)
+        with patch.object(valuation, "portfolio_closed_through", return_value=end):
+            self.assertEqual(valuation.auto_backfill(force=True)["status"], "ok")
+        self.assertEqual([Decimal(row["daily_pnl_cny"]) for row in valuation.get_daily_returns()[1:]],
+                         [Decimal("101"), Decimal("101"), Decimal("201")])
+
     def test_short_history_gap_triggers_price_and_rate_refresh(self):
         storage.ensure_database()
         security_id = ledger.create_security("US", "AAPL", "Apple", "消费电子")

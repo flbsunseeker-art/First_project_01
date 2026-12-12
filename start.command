@@ -57,8 +57,12 @@ wait_until_ready() {
   local check="$1" pid="$2" label="$3"
   local deadline=$((SECONDS + 75))
   until "$check"; do
-    if ! kill -0 "$pid" 2>/dev/null || (( SECONDS >= deadline )); then
-      echo "$label 启动失败或超时，请查看上方日志。" >&2
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "$label 启动进程已退出，请查看上方日志。" >&2
+      exit 1
+    fi
+    if (( SECONDS >= deadline )); then
+      echo "$label 启动后 75 秒内未通过就绪检查，请查看上方日志。" >&2
       exit 1
     fi
     sleep 1
@@ -115,30 +119,36 @@ fi
 
 if ! web_ready; then
   ensure_port_available "$WEB_PORT"
-  if ! command -v node >/dev/null || ! command -v pnpm >/dev/null; then
-    echo "找不到 Node.js 或 pnpm，请先安装前端运行环境。" >&2
+  if ! command -v node >/dev/null; then
+    echo "找不到 Node.js，请先安装前端运行环境。" >&2
     exit 1
   fi
-  if [[ ! -x "$WEB_DIR/node_modules/.bin/next" ]]; then
+  NEXT_CLI="$WEB_DIR/node_modules/next/dist/bin/next"
+  if [[ ! -f "$NEXT_CLI" ]]; then
     echo "前端依赖缺失。请在 apps/web 目录运行 pnpm install。" >&2
     exit 1
   fi
+  cd "$WEB_DIR"
+  export NEXT_PUBLIC_API_BASE_URL="$API_URL"
+  export NEXT_TELEMETRY_DISABLED=1
+  export NEXT_TEST_WASM_DIR=node_modules/@next/swc-wasm-nodejs
+  web_mode=start
+  if [[ "${STOCKPILOT_DEV:-0}" == "1" ]]; then
+    web_mode=dev
+  elif web_build_needed; then
+    echo "正在构建 StockPilot 前端，首次启动需要等待编译完成…"
+    node "$NEXT_CLI" build &
+    WEB_PID=$!
+    if ! wait "$WEB_PID"; then
+      WEB_PID=""
+      echo "StockPilot 前端构建失败，请查看上方编译日志。" >&2
+      exit 1
+    fi
+    WEB_PID=""
+    printf '%s\n' "$API_URL" > .next/.stockpilot-api-url
+  fi
   echo "正在启动 StockPilot 前端…"
-  (
-    cd "$WEB_DIR"
-    export NEXT_PUBLIC_API_BASE_URL="$API_URL"
-    export pnpm_config_verify_deps_before_run=warn
-    export NEXT_TELEMETRY_DISABLED=1
-    if [[ "${STOCKPILOT_DEV:-0}" == "1" ]]; then
-      exec pnpm run dev --hostname "$WEB_HOST" --port "$WEB_PORT"
-    fi
-    if web_build_needed; then
-      echo "正在构建 StockPilot 前端…"
-      pnpm run build
-      printf '%s\n' "$API_URL" > .next/.stockpilot-api-url
-    fi
-    exec pnpm run start --hostname "$WEB_HOST" --port "$WEB_PORT"
-  ) &
+  node "$NEXT_CLI" "$web_mode" --hostname "$WEB_HOST" --port "$WEB_PORT" &
   WEB_PID=$!
   wait_until_ready web_ready "$WEB_PID" "StockPilot 前端"
 fi

@@ -304,10 +304,10 @@ def get_market_refresh() -> dict:
 
 
 @router.post("/data/refresh", tags=["data"], status_code=202)
-def post_market_refresh() -> dict:
+def post_market_refresh(if_stale: bool = False) -> dict:
     from apps.api.services import market_refresh
 
-    return _jsonable(market_refresh.start())
+    return _jsonable(market_refresh.start(if_stale=if_stale))
 
 
 @router.get("/data/status", tags=["data"])

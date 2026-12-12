@@ -43,34 +43,52 @@ export function OverviewMetrics({
   const [statusUnavailable, setStatusUnavailable] = useState(false);
   const [starting, setStarting] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const loadedThrough = history?.days.filter((day) => day.status === "ok").at(-1)?.date;
 
   useEffect(() => {
     const abort = new AbortController();
     let timer: number | undefined;
     let wasRunning = attempt > 0;
-    async function poll() {
+    let pending = false;
+    async function poll(checkIfStale = false) {
+      if (pending) return;
+      pending = true;
+      window.clearTimeout(timer);
       try {
         const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(5_000)]);
-        const data = await apiGet<MarketRefresh>("/api/v1/data/refresh", signal);
+        const path = "/api/v1/data/refresh";
+        const data = checkIfStale
+          ? await apiSend<MarketRefresh>("POST", path + "?if_stale=true", undefined, signal)
+          : await apiGet<MarketRefresh>(path, signal);
         if (abort.signal.aborted) return;
         setStatusUnavailable(false);
         setRefresh(data);
         if (data.status === "running") {
           wasRunning = true;
           timer = window.setTimeout(() => void poll(), 1000);
-        } else if (wasRunning) {
+        } else if (wasRunning || (data.complete_through && data.complete_through > (loadedThrough ?? ""))) {
+          wasRunning = false;
           router.refresh();
         }
       } catch {
-        if (!abort.signal.aborted) setStatusUnavailable(true);
+        if (abort.signal.aborted) return;
+        setStatusUnavailable(true);
+        if (wasRunning) timer = window.setTimeout(() => void poll(), 2000);
+      } finally {
+        pending = false;
       }
     }
-    void poll();
+    function onVisibility() {
+      if (document.visibilityState === "visible") void poll(true);
+    }
+    void poll(attempt === 0);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       abort.abort();
       window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [attempt, router]);
+  }, [attempt, loadedThrough, router]);
 
   async function retry() {
     setStarting(true);
@@ -104,7 +122,7 @@ export function OverviewMetrics({
     : "暂无区间数据";
   const refreshing = starting || (!statusUnavailable && (!refresh || refresh.status === "running"));
   const message = refreshing
-    ? (refresh?.phase === "history" ? "最新可用行情已读取，正在补齐收盘快照…" : "正在核对最新行情及基金净值…")
+    ? (refresh?.phase === "history" ? "正在补齐收盘快照和每日收益…" : "正在核对最新行情及基金净值…")
     : statusUnavailable ? "暂时无法读取刷新状态。"
     : refresh?.status === "offline" ? "离线模式 · 使用本地数据。"
     : refresh?.status === "ok" ? "行情刷新已完成。"
@@ -147,6 +165,7 @@ export function OverviewMetrics({
       </div>
       <div className="overview-sync" role="status">
         <span>{message}</span>
+        {refresh?.complete_through && <small>收盘快照至 {refresh.complete_through}</small>}
         {!refreshing && refresh?.status !== "offline" && (
           <button className="button button-ghost" type="button" onClick={() => void retry()}>刷新行情</button>
         )}

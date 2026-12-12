@@ -6,6 +6,7 @@ import json
 import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from threading import Lock
 
 from apps.api.core.market_time import portfolio_closed_through
 from apps.api.domain import ledger
@@ -17,6 +18,7 @@ CURRENT_CACHE_TTL_SECONDS = 60
 BACKFILL_CACHE_TTL_SECONDS = 30
 _current_cache: tuple[float, dict] | None = None
 _backfill_checked_at = 0.0
+_backfill_lock = Lock()
 
 
 def invalidate_caches() -> None:
@@ -196,7 +198,9 @@ def _has_valuation_activity(day: date) -> bool:
     return quote is not None
 
 
-def value_portfolio(valuation_date: date) -> dict:
+def value_portfolio(
+    valuation_date: date, *, coverage: tuple[dict[int, str], dict[str, str]] | None = None
+) -> dict:
     market_data = _market_data()
     securities = _securities_by_id()
     positions = ledger.calculate_positions(valuation_date)
@@ -209,6 +213,14 @@ def value_portfolio(valuation_date: date) -> dict:
         if position.shares <= ZERO:
             continue
         security = securities[security_id]
+        if coverage is not None:
+            prices_through, rates_through = coverage
+            target = valuation_date.isoformat()
+            if prices_through.get(security_id, "") < target:
+                raise market_data.MarketDataError(f"{security['name']} 缺少截至该日的收盘价或净值")
+            currency = security["currency"]
+            if currency != "CNY" and rates_through.get(currency, "") < target:
+                raise market_data.MarketDataError(f"{currency}/CNY 缺少截至该日的历史汇率")
         close = market_data.get_cached_price(security_id, valuation_date)
         rate = market_data.get_cached_rate(security["currency"], valuation_date)
         if close is None:
@@ -363,6 +375,7 @@ def _record_incomplete(day: date, message: str) -> None:
                 status = 'incomplete', is_final = 0,
                 error_message = excluded.error_message,
                 calculated_at = excluded.calculated_at
+            WHERE daily_portfolio_snapshots.status != 'ok' OR daily_portfolio_snapshots.is_final = 0
             """,
             (
                 day.isoformat(),
@@ -377,6 +390,26 @@ def _record_incomplete(day: date, message: str) -> None:
 
 def backfill_snapshots(
     start_date: date, end_date: date, *, refresh_market_data: bool = True
+) -> dict:
+    with _backfill_lock:
+        return _backfill_snapshots(start_date, end_date, refresh_market_data=refresh_market_data)
+
+
+def _history_coverage() -> tuple[dict[int, str], dict[str, str]]:
+    with storage.get_connection() as conn:
+        prices = dict(conn.execute(
+            """SELECT security_id, MAX(price_date) FROM market_prices
+               WHERE status = 'ok' GROUP BY security_id"""
+        ).fetchall())
+        rates = dict(conn.execute(
+            """SELECT currency, MAX(rate_date) FROM exchange_rates
+               WHERE status = 'ok' GROUP BY currency"""
+        ).fetchall())
+    return prices, rates
+
+
+def _backfill_snapshots(
+    start_date: date, end_date: date, *, refresh_market_data: bool
 ) -> dict:
     end_date = min(end_date, portfolio_closed_through())
     if start_date > end_date:
@@ -400,20 +433,24 @@ def backfill_snapshots(
     errors: list[str] = []
     completed = 0
     try:
+        coverage = None
         if refresh_market_data and securities and start_date <= end_date:
-            market_data.ensure_price_history(securities, start_date, end_date)
-            market_data.ensure_rate_history(currencies, start_date, end_date)
+            errors.extend(market_data.ensure_price_history(securities, start_date, end_date) or [])
+            errors.extend(market_data.ensure_rate_history(currencies, start_date, end_date) or [])
+            coverage = _history_coverage()
         for day in _days(start_date, end_date):
             if not _has_valuation_activity(day):
                 continue
             try:
-                snapshot = value_portfolio(day)
+                snapshot = value_portfolio(day, coverage=coverage)
                 _save_snapshot(snapshot, is_final=True)
                 completed += 1
             except Exception as exc:
                 message = str(exc)
                 errors.append(f"{day.isoformat()}: {message}")
                 _record_incomplete(day, message)
+                # Later daily P&L would otherwise span this unresolved session.
+                break
         status = "partial" if errors else "ok"
     except Exception as exc:
         errors.append(str(exc))
@@ -457,10 +494,10 @@ def rebuild_from(start_date: date | str) -> dict:
     return backfill_snapshots(start, end)
 
 
-def auto_backfill(*, repair_history: bool = True) -> dict:
+def auto_backfill(*, force: bool = False, rebuild_since: str | None = None) -> dict:
     global _backfill_checked_at
     now = time.monotonic()
-    if now - _backfill_checked_at < BACKFILL_CACHE_TTL_SECONDS:
+    if not force and now - _backfill_checked_at < BACKFILL_CACHE_TTL_SECONDS:
         return {"status": "ok", "completed": 0, "errors": [], "cached": True}
     storage.ensure_database()
     first = ledger.earliest_ledger_date()
@@ -477,39 +514,38 @@ def auto_backfill(*, repair_history: bool = True) -> dict:
         row = conn.execute(
             """
             SELECT MAX(snapshot_date) AS last_day
-            FROM daily_portfolio_snapshots WHERE status = 'ok'
-            """
-        ).fetchone()
-        first_ok = conn.execute(
-            """
-            SELECT MIN(snapshot_date) AS first_day
-            FROM daily_portfolio_snapshots WHERE status = 'ok'
+            FROM daily_portfolio_snapshots WHERE status = 'ok' AND is_final = 1
             """
         ).fetchone()
         incomplete = conn.execute(
             """
             SELECT MIN(snapshot_date) AS first_incomplete
             FROM daily_portfolio_snapshots
-            WHERE status != 'ok' AND snapshot_date <= ?
+            WHERE (status != 'ok' OR is_final = 0) AND snapshot_date BETWEEN ? AND ?
             """,
-            (end.isoformat(),),
+            (first, end.isoformat()),
         ).fetchone()
-    if repair_history and incomplete and incomplete["first_incomplete"]:
-        start = date.fromisoformat(incomplete["first_incomplete"])
-        if start <= end:
-            _backfill_checked_at = now
-            return rebuild_from(start)
-    first_day = date.fromisoformat(first)
-    if repair_history and first_ok and first_ok["first_day"]:
-        earliest_ok = date.fromisoformat(first_ok["first_day"])
-        if first_day < earliest_ok:
-            _backfill_checked_at = now
-            return backfill_snapshots(first_day, earliest_ok - timedelta(days=1))
+        gaps = conn.execute(
+            """
+            SELECT DISTINCT m.price_date FROM market_prices m
+            LEFT JOIN daily_portfolio_snapshots d ON d.snapshot_date = m.price_date
+            WHERE m.status = 'ok' AND m.price_date BETWEEN ? AND ? AND d.snapshot_date IS NULL
+            ORDER BY m.price_date
+            """,
+            (first, row["last_day"] or first),
+        ).fetchall()
     start = (
         date.fromisoformat(row["last_day"]) + timedelta(days=1)
-        if row and row["last_day"]
-        else first_day
+        if row["last_day"] else date.fromisoformat(first)
     )
+    for gap in gaps:
+        day = date.fromisoformat(gap["price_date"])
+        if day.weekday() < 5 and _has_valuation_activity(day):
+            start = min(start, day)
+            break
+    for candidate in (incomplete["first_incomplete"], rebuild_since):
+        if candidate:
+            start = min(start, date.fromisoformat(candidate))
     if start > end:
         _backfill_checked_at = now
         return {"status": "ok", "completed": 0, "errors": []}

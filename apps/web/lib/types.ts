@@ -22,6 +22,7 @@ export type MarketRefresh = {
   status: "idle" | "running" | "ok" | "partial" | "failed" | "offline";
   phase: "quotes" | "history" | null;
   finished_at: string | null;
+  complete_through?: string | null;
   warnings: string[];
   overview: Overview | null;
 };

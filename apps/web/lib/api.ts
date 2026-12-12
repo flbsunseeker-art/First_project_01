@@ -21,11 +21,12 @@ export async function apiGet<T>(path: string, signal = AbortSignal.timeout(12_00
   return response.json() as Promise<T>;
 }
 
-export async function apiSend<T>(method: "POST" | "PATCH" | "DELETE", path: string, body?: unknown) {
+export async function apiSend<T>(method: "POST" | "PATCH" | "DELETE", path: string, body?: unknown, signal?: AbortSignal) {
   const response = await fetch(`${API_BASE_URL}${path}`, {
     method,
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   });
   if (!response.ok) {
     throw {
