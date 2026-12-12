@@ -37,12 +37,14 @@ export function ReturnCalendar({ history, initialMonth }: { history: CalendarHis
   );
   const [year, setYear] = useState(currentYear);
   const years = history.calendar.years.map((item) => item.start.slice(0, 4));
+  const pending = history.days.find((day) => day.date.startsWith(month) && day.status === "incomplete");
   const days = new Map(history.days.map((day) => [day.date, day]));
   const calendarDays = dayRange(month);
   const offset = (new Date(`${month}-01T00:00:00Z`).getUTCDay() + 6) % 7;
   const daily = calendarDays.map((date) => ({
     start: date, end: date, pnl: days.get(date)?.pnl ?? null,
-    label: date.slice(8).replace(/^0/, ""), note: days.get(date)?.status === "incomplete" ? "快照不完整" : "",
+    label: date.slice(8).replace(/^0/, ""), note: days.get(date)?.status === "incomplete"
+      ? (days.get(date)?.reason?.includes("净值") ? "待补净值" : "待补数据") : "",
   }));
   const buckets = grain === "day" ? daily : (
     grain === "week" ? history.calendar.weeks[month] ?? [] :
@@ -103,6 +105,9 @@ export function ReturnCalendar({ history, initialMonth }: { history: CalendarHis
         </div>}
       </div>
 
+      {pending && (grain === "day" || grain === "week") && <p className="return-pending">
+        {pending.date.slice(5)} · {pending.reason?.split("（")[0] || "收盘数据尚未齐全"}，补齐后自动计入收益。
+      </p>}
       {view === "bars" ? (
         <SeriesChart key={`${grain}-${month}-${year}`} bars label="收益柱形图"
           points={buckets.map((item) => ({

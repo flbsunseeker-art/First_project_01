@@ -65,18 +65,16 @@ wait_until_ready() {
       echo "$label 启动后 75 秒内未通过就绪检查，请查看上方日志。" >&2
       exit 1
     fi
-    sleep 1
+    sleep 0.1
   done
 }
 
 has_backend_deps() {
   "$1" - <<'PY' >/dev/null 2>&1
-import fastapi
-import uvicorn
-import akshare
-import jinja2
-import pandas
-import yfinance
+# Verify installation without loading every data vendor before starting the API.
+from importlib.util import find_spec
+required = ("fastapi", "uvicorn", "akshare", "jinja2", "pandas", "yfinance", "requests")
+raise SystemExit(0 if all(find_spec(name) for name in required) else 1)
 PY
 }
 
@@ -95,16 +93,24 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+echo "StockPilot 网页地址：$WEB_URL（请等待服务就绪）"
+
 if ! api_ready; then
   ensure_port_available "$API_PORT"
-  if [[ -z "${PYTHON:-}" ]]; then
-    PYTHON=python3
-    if [[ -x "$ROOT_DIR/.venv/bin/python" ]] && has_backend_deps "$ROOT_DIR/.venv/bin/python"; then
-      PYTHON="$ROOT_DIR/.venv/bin/python"
-    fi
+  if [[ -n "${PYTHON:-}" ]]; then
+    candidates=("$PYTHON")
+  else
+    candidates=("$ROOT_DIR/.venv/bin/python" python3)
   fi
-  if ! has_backend_deps "$PYTHON"; then
-    echo "后端依赖缺失。请在项目目录运行 $PYTHON -m pip install -r requirements.txt" >&2
+  PYTHON=""
+  for candidate in "${candidates[@]}"; do
+    if command -v "$candidate" >/dev/null && has_backend_deps "$candidate"; then
+      PYTHON="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$PYTHON" ]]; then
+    echo "未找到依赖完整的 Python 环境。请在项目目录检查虚拟环境和 requirements.txt。" >&2
     exit 1
   fi
   echo "正在启动 StockPilot 后端…"
@@ -112,7 +118,7 @@ if ! api_ready; then
   if [[ "${STOCKPILOT_DEV:-0}" == "1" ]]; then
     api_args+=(--reload)
   fi
-  "$PYTHON" -m uvicorn "${api_args[@]}" &
+  "$PYTHON" -m uvicorn "${api_args[@]}" </dev/null &
   API_PID=$!
   wait_until_ready api_ready "$API_PID" "StockPilot 后端"
 fi
@@ -136,19 +142,17 @@ if ! web_ready; then
   if [[ "${STOCKPILOT_DEV:-0}" == "1" ]]; then
     web_mode=dev
   elif web_build_needed; then
-    echo "正在构建 StockPilot 前端，首次启动需要等待编译完成…"
-    node "$NEXT_CLI" build &
-    WEB_PID=$!
-    if ! wait "$WEB_PID"; then
-      WEB_PID=""
+    echo "正在构建 StockPilot 前端，完成后将启动网页。后台行情刷新可能同时输出日志。"
+    # With job control enabled, Next's interactive build spinner can suspend a
+    # background process that touches the terminal. Keep the build in front.
+    if ! node "$NEXT_CLI" build </dev/null; then
       echo "StockPilot 前端构建失败，请查看上方编译日志。" >&2
       exit 1
     fi
-    WEB_PID=""
     printf '%s\n' "$API_URL" > .next/.stockpilot-api-url
   fi
   echo "正在启动 StockPilot 前端…"
-  node "$NEXT_CLI" "$web_mode" --hostname "$WEB_HOST" --port "$WEB_PORT" &
+  node "$NEXT_CLI" "$web_mode" --hostname "$WEB_HOST" --port "$WEB_PORT" </dev/null &
   WEB_PID=$!
   wait_until_ready web_ready "$WEB_PID" "StockPilot 前端"
 fi

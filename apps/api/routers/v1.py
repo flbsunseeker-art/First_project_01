@@ -224,10 +224,10 @@ def get_performance(calendar: bool = False) -> dict:
 
 
 @router.get("/analytics/benchmarks", tags=["analytics"])
-def get_benchmark_comparison() -> dict:
+def get_benchmark_comparison(cached_only: bool = False) -> dict:
     from apps.api.services import benchmarks, performance
 
-    return _jsonable(benchmarks.get_comparison(performance.history()))
+    return _jsonable(benchmarks.get_comparison(performance.history(contributions=False), cached_only=cached_only))
 
 
 @router.get("/analytics/snapshots/{snapshot_date}", tags=["analytics"])

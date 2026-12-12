@@ -7,6 +7,19 @@ from apps.api.core.market_time import SHANGHAI, portfolio_closed_through
 
 
 class PerformanceTests(unittest.TestCase):
+    def test_calendar_quarter_and_clipped_six_month_window(self):
+        days = [
+            {"date": day, "pnl": D(1), "daily_rate": D(".01"), "status": "ok"}
+            for day in ("2024-02-29", "2024-03-01", "2024-06-28", "2024-07-01", "2024-08-30")
+        ]
+        periods = performance._periods(days, date(2024, 8, 31))
+        self.assertEqual(periods["half_year"]["from_date"], "2024-03-01")
+        self.assertEqual(periods["half_year"]["pnl"], 4)
+        self.assertEqual(periods["quarter"]["from_date"], "2024-07-01")
+        self.assertEqual(periods["quarter"]["return_pct"], D("2.01"))
+        self.assertIsNone(periods["today"]["pnl"])
+        self.assertEqual(performance._periods(days, date(2025, 1, 1))["half_year"]["pnl"], 1)
+
     def test_china_midnight_does_not_finalize_a_us_session(self):
         self.assertEqual(
             portfolio_closed_through(datetime(2026, 11, 21, 0, 10, tzinfo=SHANGHAI)),

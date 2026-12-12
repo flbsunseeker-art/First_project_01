@@ -1,3 +1,5 @@
+export type Contribution = { id: number; market: string; code: string; name: string; pnl: string };
+
 export type Overview = {
   status: string;
   total_market_value_cny?: string | null;
@@ -5,6 +7,7 @@ export type Overview = {
   total_pnl_cny?: string | null;
   total_pnl_pct?: string | null;
   today_pnl_cny?: string | null;
+  today_contributions?: Contribution[] | null;
   today_pnl_pct?: string | null;
   realized_pnl_cny?: string | null;
   unrealized_pnl_cny?: string | null;
@@ -123,9 +126,10 @@ export type DailyReturn = {
   status: string;
 };
 
-export type ReturnPeriod = "today" | "year" | "last_year" | "rolling_year";
+export type ReturnPeriod = "today" | "quarter" | "half_year" | "rolling_year" | "year";
 
 export type PeriodPerformance = {
+  contributions: Contribution[] | null;
   pnl: string | null;
   return_pct: string | null;
   from_date: string | null;
@@ -142,6 +146,7 @@ export type PerformanceHistory = {
     market_value: string | null;
     pnl: string | null;
     status: "ok" | "incomplete";
+    reason?: string | null;
   }[];
 };
 
@@ -163,6 +168,7 @@ export type CalendarHistory = PerformanceHistory & {
 };
 
 export type BenchmarkComparison = {
+  needs_refresh?: boolean;
   points: { date: string; portfolio: string; csi300: string; csi500: string }[];
   from_date: string | null;
   through: string | null;

@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 
 from apps.api.core.config import settings
 
@@ -17,6 +18,8 @@ LEGACY_DB_FILE = BASE_DIR / "portfolio.db"
 DB_FILE = settings.db_file
 SCHEMA_VERSION = "5"
 HISTORY_BASELINE_DATE = "2026-05-11"
+_init_lock = Lock()
+_initialized_file: tuple | None = None
 
 
 def get_connection() -> sqlite3.Connection:
@@ -480,7 +483,27 @@ def _ensure_history_baseline(conn: sqlite3.Connection) -> Path | None:
     return backup
 
 
+def _database_stamp() -> tuple | None:
+    try:
+        info = DB_FILE.stat()
+    except FileNotFoundError:
+        return None
+    return (DB_FILE, SCHEMA_VERSION, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def ensure_database() -> dict:
+    """Skip repeated schema work on unchanged files. Never cache ledger rows."""
+    global _initialized_file
+    with _init_lock:
+        stamp = _database_stamp()
+        if stamp is not None and stamp == _initialized_file:
+            return {"migrated": 0, "backup": None}
+        result = _initialize_database()
+        _initialized_file = _database_stamp()
+        return result
+
+
+def _initialize_database() -> dict:
     location_backup = _migrate_default_database_location()
     DB_FILE.parent.mkdir(parents=True, exist_ok=True)
     with get_connection() as conn:
@@ -490,7 +513,8 @@ def ensure_database() -> dict:
         _migrate_schema(conn)
         migrated = _migrate_legacy_holdings(conn)
         baseline_backup = _ensure_history_baseline(conn)
-        _set_metadata(conn, "schema_version", SCHEMA_VERSION)
+        if _metadata(conn, "schema_version") != SCHEMA_VERSION:
+            _set_metadata(conn, "schema_version", SCHEMA_VERSION)
         conn.commit()
     backup = baseline_backup or legacy_backup or schema_backup or location_backup
     return {

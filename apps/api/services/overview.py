@@ -81,6 +81,7 @@ def valuation_overview(current: dict) -> dict:
         **totals,
         "status": "ok",
         "valuation_date": date.today(),
+        "today_contributions": current.get("today_contributions"),
         "asset_values": asset_values,
         "quote_from": min(dates, default=None),
         "quote_through": max(dates, default=None),

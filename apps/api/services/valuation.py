@@ -85,7 +85,8 @@ def _trade_flows(
 
 
 def _external_flows_by_security(
-    conn, day: date, since: date | None = None, current_marks: dict | None = None
+    conn, day: date, since: date | None = None, current_marks: dict | None = None,
+    *, archived_marks: bool = False,
 ) -> dict[int, Decimal]:
     clauses = ["baseline_value_cny IS NOT NULL", "start_date <= ?"]
     params = [day.isoformat()]
@@ -112,6 +113,16 @@ def _external_flows_by_security(
         if effective_date <= start:
             continue
         mark = (current_marks or {}).get(sid) if effective_date == end else None
+        if archived_marks and mark is None:
+            # A price or FX correction after the close must not reprice a booked reconciliation.
+            archived = conn.execute(
+                """SELECT p.close_price, p.cny_rate FROM daily_position_snapshots p
+                   JOIN daily_portfolio_snapshots d ON p.snapshot_date = d.snapshot_date
+                   WHERE p.security_id = ? AND p.snapshot_date = ? AND d.status = 'ok' AND d.is_final = 1""",
+                (sid, effective_date),
+            ).fetchone()
+            if archived:
+                mark = Decimal(archived[0]), Decimal(archived[1])
         if mark is None:
             quote = conn.execute(
                 """SELECT close_price FROM market_prices
@@ -204,6 +215,8 @@ def value_portfolio(
     market_data = _market_data()
     securities = _securities_by_id()
     positions = ledger.calculate_positions(valuation_date)
+    if coverage is not None:
+        _check_close_inputs(valuation_date, coverage[0], securities, positions)
     details = []
     total_value = ZERO
     total_cost = ZERO
@@ -214,10 +227,8 @@ def value_portfolio(
             continue
         security = securities[security_id]
         if coverage is not None:
-            prices_through, rates_through = coverage
+            rates_through = coverage[1]
             target = valuation_date.isoformat()
-            if prices_through.get(security_id, "") < target:
-                raise market_data.MarketDataError(f"{security['name']} 缺少截至该日的收盘价或净值")
             currency = security["currency"]
             if currency != "CNY" and rates_through.get(currency, "") < target:
                 raise market_data.MarketDataError(f"{currency}/CNY 缺少截至该日的历史汇率")
@@ -406,6 +417,29 @@ def _history_coverage() -> tuple[dict[int, str], dict[str, str]]:
                WHERE status = 'ok' GROUP BY currency"""
         ).fetchall())
     return prices, rates
+
+
+def _check_close_inputs(day: date, prices: dict[int, str], securities: dict[int, dict], positions: dict) -> None:
+    """Expose the entire day's shortfall, not just the first instrument."""
+    target = day.isoformat()
+    held = {sid for sid, pos in positions.items() if pos.shares > 0}
+    with storage.get_connection() as conn:
+        hk = {row[0] for row in conn.execute(
+            """SELECT p.security_id FROM market_prices p JOIN securities s ON p.security_id=s.id
+               WHERE s.market='HK' AND p.status='ok' AND p.price_date=?""", (target,)
+        )}
+    missing = [s for s in securities.values() if s["id"] in held and (
+        prices.get(s["id"], "") < target or (s["market"] == "HK" and hk and s["id"] not in hk)
+    )]
+    if missing:
+        navs = [s["code"] for s in missing if s["market"] == "FUND"]
+        stocks = [s["name"] for s in missing if s["market"] != "FUND"]
+        reasons = []
+        if stocks:
+            reasons.append(f"缺少收盘价（{'、'.join(stocks)}）")
+        if navs:
+            reasons.append(f"缺少 {len(navs)} 只基金的当日净值（{'、'.join(navs)}）")
+        raise _market_data().MarketDataError("；".join(reasons))
 
 
 def _backfill_snapshots(
@@ -687,16 +721,13 @@ def current_valuation(
                 (previous_date.isoformat(), date.today().isoformat()),
             ).fetchall()
     for trade in today_trades:
-        amount = (
-            Decimal(trade["shares"])
-            * Decimal(trade["price"])
-            * (
-                market_data.get_cached_rate(
-                    trade["currency"], trade["trade_date"]
-                )
-                or rates[trade["currency"]]
-            )
-        )
+        rate = market_data.get_cached_rate(trade["currency"], trade["trade_date"])
+        if rate is None and trade["trade_date"] == day.isoformat():
+            rate = rates.get(trade["currency"])
+        if not rate:
+            missing.append(f"{trade['trade_date']} 缺少 {trade['currency']}/CNY 汇率")
+            continue
+        amount = Decimal(trade["shares"]) * Decimal(trade["price"]) * rate
         if trade["side"] == "BUY":
             today_buy += amount
             today_buy_by_security[trade["security_id"]] = (
@@ -724,20 +755,29 @@ def current_valuation(
         if previous is not None and not missing
         else None
     )
+    today_contributions = None
+    by_security = {}
+    if today_pnl is not None:
+        from apps.api.services.performance import contribution_rows
+
+        current_values = {row["id"]: row["market_value_cny"] for row in rows}
+        ids = (current_values.keys() | previous_values.keys() | today_buy_by_security.keys()
+               | today_sell_by_security.keys() | external_by_security.keys())
+        by_security = {
+            sid: current_values.get(sid, ZERO) - previous_values.get(sid, ZERO)
+            - today_buy_by_security.get(sid, ZERO) + today_sell_by_security.get(sid, ZERO)
+            - external_by_security.get(sid, ZERO)
+            for sid in ids
+        }
+        with storage.get_connection() as conn:
+            today_contributions = contribution_rows(conn, by_security, today_pnl)
     for row in rows:
         if total_value and not missing:
             row["position_pct"] = row["market_value_cny"] / total_value * Decimal("100")
         previous_value = previous_values.get(row["id"])
         if previous_value is None or missing:
             continue
-        security_id = row["id"]
-        security_today_pnl = (
-            row["market_value_cny"]
-            - previous_value
-            - today_buy_by_security.get(security_id, ZERO)
-            + today_sell_by_security.get(security_id, ZERO)
-            - external_by_security.get(security_id, ZERO)
-        )
+        security_today_pnl = by_security[row["id"]]
         row["today_pnl_cny"] = security_today_pnl
         row["today_pnl_pct"] = (
             security_today_pnl / previous_value * Decimal("100")
@@ -757,6 +797,7 @@ def current_valuation(
             else None
         ),
         "today_pnl_cny": today_pnl,
+        "today_contributions": today_contributions,
         "today_pnl_pct": (
             today_pnl / Decimal(previous["total_market_value_cny"]) * Decimal("100")
             if today_pnl is not None

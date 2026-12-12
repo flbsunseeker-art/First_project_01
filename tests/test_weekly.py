@@ -1,6 +1,6 @@
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +11,90 @@ from apps.api.services import diagnosis, valuation, weekly
 
 
 class WeeklyReviewTests(unittest.TestCase):
+    def test_opportunity_count_and_history_exclude_current_or_later_reports(self):
+        periods = [date(2026, 11, day) for day in (1, 8, 15, 22, 29)]
+        source = diagnosis.Evidence(title="公告", url="https://example.com", published_on=date(2026, 10, 1))
+        def candidate(n):
+            return diagnosis.Opportunity(title=f"观察{n}", reasoning="新披露", risk="成本", check="下季", evidence=["a"])
+        data = dict(summary="组合", strategy_summary="", outside_summary="", findings=[],
+                    strategies=[], evidence={"a": source}, outside=[candidate(i) for i in range(3)])
+        with self.assertRaises(ValueError):
+            diagnosis.Analysis(**{**data, "outside": [candidate(i) for i in range(4)]})
+        report = diagnosis.Analysis(**data)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(storage, "DB_FILE", Path(tmp) / "test.db"),
+            patch.object(diagnosis, "scan_week", return_value={
+                "start": "2026-11-02", "end": "2026-11-06", "assets": []
+            }),
+        ):
+            storage.ensure_database()
+            for index, day in enumerate(periods):
+                report.outside = [candidate(index), candidate(8), candidate(9)]
+                diagnosis.publish(day, report)
+            history = diagnosis.research_context(periods[3])["recent_opportunities"]
+            self.assertEqual([entry["titles"][0] for entry in history], ["观察2", "观察1", "观察0"])
+            report.outside = [candidate(1), candidate(1)]
+            with self.assertRaisesRegex(ValueError, "重复"):
+                diagnosis.publish(periods[4], report, keep_snapshot=True)
+
+    def test_tracking_survives_a_gap_and_ends_explicitly_without_repeating_findings(self):
+        first, second, third = date(2026, 11, 15), date(2026, 12, 6), date(2026, 12, 13)
+        issue = diagnosis.TrackedIssue(
+            id="cash", title="回款", original_view="回款有待验证", update="暂未披露",
+            status="继续核实", next_check="下季现金流量表",
+        )
+        analysis = diagnosis.Analysis(
+            summary="本周无新增重点", strategy_summary="", outside_summary="",
+            findings=[], strategies=[], outside=[], evidence={}, tracking=[issue],
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(storage, "DB_FILE", Path(tmp) / "ledger.db"),
+            patch.object(diagnosis, "scan_week", return_value={
+                "start": "2026-11-09", "end": "2026-11-13", "assets": []
+            }) as scan,
+        ):
+            sid = ledger.create_security("A", "600003", "示例")
+            ledger.record_trade(sid, "2026-11-20", "BUY", 10, 10)
+            ledger.record_trade(sid, "2026-12-07", "BUY", 10, 12)
+            diagnosis.publish(first, analysis)
+            analysis.summary = "内容发生变化"
+            with self.assertRaisesRegex(ValueError, "已归档"):
+                diagnosis.publish(first, analysis)
+            scan.return_value = {"start": "2026-11-30", "end": "2026-12-04", "assets": []}
+            ctx = diagnosis.research_context(second)
+            self.assertEqual(ctx["previous_review"]["tracking"][0]["id"], "cash")
+            self.assertEqual([e["day"] for e in ctx["ledger_changes"]["events"]], ["2026-11-20"])
+            analysis.tracking = []
+            with self.assertRaisesRegex(ValueError, "缺少复核"):
+                diagnosis.publish(second, analysis)
+            analysis.tracking = [issue, issue]
+            with self.assertRaisesRegex(ValueError, "ID 重复"):
+                diagnosis.publish(second, analysis)
+            analysis.tracking = [issue]
+            issue.original_view = "重写原判断"
+            with self.assertRaisesRegex(ValueError, "保留原判断"):
+                diagnosis.publish(second, analysis)
+            issue.original_view = "回款有待验证"
+            issue.next_check = ""
+            with self.assertRaisesRegex(ValueError, "验证条件"):
+                diagnosis.publish(second, analysis)
+            issue.status = "结束跟踪"
+            issue.update = "本期已完成核对。"
+            issue.evidence = ["missing"]
+            with self.assertRaisesRegex(ValueError, "引用不存在"):
+                diagnosis.publish(second, analysis)
+            issue.evidence = []
+            diagnosis.publish(second, analysis, check_only=True)
+            self.assertEqual(len(diagnosis.read_report()["editions"]), 1)
+            backups = Path(tmp) / "backups"
+            self.assertEqual(list(backups.glob("ledger.research-*.db")), [])
+            diagnosis.publish(second, analysis)
+            self.assertEqual(len(list(backups.glob("ledger.research-*.db"))), 1)
+            self.assertEqual(diagnosis.read_report()["report"]["analysis"]["tracking"][0]["status"], "结束跟踪")
+            self.assertEqual(diagnosis.research_context(third)["previous_review"]["tracking"], [])
+
     def test_new_diagnosis_archive_starts_fresh_and_rejects_future_evidence(self):
         cutoff = date(2026, 11, 22)
         source = diagnosis.Evidence(
@@ -114,6 +198,31 @@ class WeeklyReviewTests(unittest.TestCase):
         self.assertEqual(stock["direction"], "优先复核回款")
         self.assertIn("1.50", stock["valuation"])
         self.assertIn("-0.50", stock["reason"])
+
+    def test_saturday_scan_uses_only_confirmed_days_and_actual_cutoff(self):
+        saturday = datetime.fromisoformat("2026-12-12T15:05:00+08:00")
+        sunday = date(2026, 12, 13)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(storage, "DB_FILE", Path(tmp) / "ledger.db"),
+            patch.object(diagnosis, "datetime", wraps=datetime) as clock,
+        ):
+            clock.now.return_value = saturday
+            sid = ledger.create_security("A", "600000", "示例")
+            ledger.record_trade(sid, "2026-12-04", "BUY", 10, 100)
+            for day, price in [("2026-12-04", "100"), ("2026-12-10", "104")]:
+                with storage.get_connection() as conn:
+                    conn.execute("INSERT INTO market_prices VALUES (?,?,?,'test','ok',?)", (sid, day, price, day))
+                valuation._save_snapshot(valuation.value_portfolio(date.fromisoformat(day)))
+            valuation._record_incomplete(date(2026, 12, 11), "净值未齐")
+            scan = diagnosis.scan_week(sunday)
+            self.assertTrue(scan["partial"])
+            self.assertEqual(scan["end"], "2026-12-10")
+            self.assertEqual(scan["weekly_pnl_cny"], 40)
+            self.assertEqual(scan["assets"][0]["weekly_pnl_cny"], 40)
+            self.assertEqual(scan["cutoff"], saturday.isoformat())
+            with self.assertRaisesRegex(ValueError, "尚未完成跨市场收盘"):
+                diagnosis.scan_week(date(2026, 12, 20))
 
     def test_historical_archive_flows_ranking_and_cutoff(self):
         with (

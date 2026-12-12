@@ -11,7 +11,6 @@ import json
 import threading
 import time
 
-import pandas as pd
 import requests
 
 from apps.api.adapters.fetcher import fetch_stock_price, get_exchange_rates
@@ -40,6 +39,8 @@ def _date_text(value) -> str:
         value = value.date()
     if isinstance(value, date):
         return value.isoformat()
+    import pandas as pd
+
     return pd.Timestamp(value).date().isoformat()
 
 
@@ -69,6 +70,7 @@ def _upsert_prices(security_id: int, rows: list[tuple[str, Decimal]], source: st
 
 def _akshare_history(security: dict, start: date, end: date) -> list[tuple[str, Decimal]]:
     import akshare as ak
+    import pandas as pd
 
     start_text = start.strftime("%Y%m%d")
     end_text = end.strftime("%Y%m%d")
@@ -85,14 +87,6 @@ def _akshare_history(security: dict, start: date, end: date) -> list[tuple[str, 
     elif security["market"] == "A":
         frame = ak.stock_zh_a_hist(
             symbol=code,
-            period="daily",
-            start_date=start_text,
-            end_date=end_text,
-            adjust="",
-        )
-    elif security["market"] == "HK":
-        frame = ak.stock_hk_hist(
-            symbol=security["code"],
             period="daily",
             start_date=start_text,
             end_date=end_text,
@@ -128,6 +122,7 @@ def _yfinance_symbol(security: dict) -> str:
 def _yfinance_history(
     security: dict, start: date, end: date
 ) -> list[tuple[str, Decimal]]:
+    import pandas as pd
     import yfinance as yf
 
     if security["market"] == "US":
@@ -179,9 +174,9 @@ def _fund_nav_history(
     return rows
 
 
-def _eastmoney_us_history(security: dict, start: date, end: date) -> list[tuple[str, Decimal]]:
+def _eastmoney_history(security: dict, start: date, end: date) -> list[tuple[str, Decimal]]:
     code = security["code"]
-    for market in (105, 106, 107):  # Nasdaq, NYSE, NYSE American
+    for market in ((116,) if security["market"] == "HK" else (105, 106, 107)):
         response = requests.get(
             "https://push2his.eastmoney.com/api/qt/stock/kline/get",
             params={
@@ -204,6 +199,53 @@ def _eastmoney_us_history(security: dict, start: date, end: date) -> list[tuple[
     return []
 
 
+def _tencent_hk_history(security: dict, start: date, end: date) -> list[tuple[str, Decimal]]:
+    symbol = "hk" + security["code"].zfill(5)
+    response = requests.get(
+        "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+        params={"param": f"{symbol},day,{start},{end},640,"},
+        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"},
+        timeout=(3, 8),
+    )
+    response.raise_for_status()
+    result = response.json()
+    if result.get("code") != 0:
+        return []
+    # Never substitute qfqday/hfqday: the ledger uses unadjusted closing prices.
+    rows = result["data"][symbol].get("day") or []
+    return [(day, Decimal(str(close))) for day, _, close, *_ in rows
+            if start.isoformat() <= day <= end.isoformat()]
+
+
+def _fetch_hk_prices(security: dict, start: date, end: date) -> int:
+    # Short windows keep both vendors within their daily-bar limits.
+    count = 0
+    while start <= end:
+        through = min(start + timedelta(days=364), end)
+        saved = set()
+        failures = []
+        for source, fetch in (("tencent-hk", _tencent_hk_history), ("eastmoney-hk", _eastmoney_history)):
+            try:
+                rows = [(day, value) for day, value in fetch(security, start, through)
+                        if value.is_finite() and value > 0 and day not in saved
+                        and start <= date.fromisoformat(day) <= through]
+            except (requests.RequestException, ValueError, KeyError, ArithmeticError, TypeError, AttributeError) as exc:
+                failures.append(f"{source} {type(exc).__name__}")
+                continue
+            if not rows:
+                failures.append(f"{source} 无数据")
+                continue
+            count += _upsert_prices(security["id"], rows, source)
+            saved.update(d for d, _ in rows)
+            days = (start + timedelta(days=i) for i in range((through - start).days + 1))
+            if all(d.isoformat() in saved for d in days if d.weekday() < 5):
+                break
+        if not saved:
+            raise MarketDataError(f"{security['name']} 港股历史行情未取得（{'，'.join(failures)}）")
+        start = through + timedelta(days=1)
+    return count
+
+
 def _sina_us_history(security: dict, start: date, end: date) -> list[tuple[str, Decimal]]:
     code = security["code"]
     response = requests.get(
@@ -223,11 +265,13 @@ def _sina_us_history(security: dict, start: date, end: date) -> list[tuple[str, 
 def fetch_historical_prices(security: dict, start: date, end: date) -> int:
     rows: list[tuple[str, Decimal]] = []
     source = "akshare"
+    if security["market"] == "HK":
+        return _fetch_hk_prices(security, start, end)
     if security["market"] == "US":
         end = min(end, us_closed_through())
         if start > end:
             return 0
-        for provider, fetch in (("eastmoney-us", _eastmoney_us_history), ("sina-us", _sina_us_history)):
+        for provider, fetch in (("eastmoney-us", _eastmoney_history), ("sina-us", _sina_us_history)):
             try:
                 rows = fetch(security, start, end)
             except (requests.RequestException, ValueError, KeyError, ArithmeticError):
@@ -241,7 +285,7 @@ def fetch_historical_prices(security: dict, start: date, end: date) -> int:
             rows = []
         if rows:
             return _upsert_prices(security["id"], rows, "eastmoney-fund-nav")
-    if security["market"] in {"A", "HK", "FUND"}:
+    if security["market"] in {"A", "FUND"}:
         try:
             rows = _akshare_history(security, start, end)
         except Exception:
@@ -266,8 +310,20 @@ def ensure_price_history(securities: list[dict], start: date, end: date) -> list
     errors = []
     fetch_start = start - timedelta(days=10)
     expected_last_day = _latest_weekday(end)
+    with storage.get_connection() as conn:
+        hk_sessions = {row[0] for row in conn.execute(
+            """SELECT DISTINCT price_date FROM market_prices p JOIN securities s ON p.security_id=s.id
+               WHERE s.market='HK' AND p.status='ok' AND price_date BETWEEN ? AND ?""",
+            (start.isoformat(), end.isoformat()),
+        )}
     for security in securities:
         with storage.get_connection() as conn:
+            hk_gaps = set()
+            if security["market"] == "HK":
+                hk_gaps = hk_sessions - {item[0] for item in conn.execute(
+                    """SELECT price_date FROM market_prices WHERE security_id=? AND status='ok'
+                       AND price_date BETWEEN ? AND ?""", (security["id"], start.isoformat(), end.isoformat())
+                )}
             row = conn.execute(
                 """
                 SELECT MIN(price_date) AS first_day, MAX(price_date) AS last_day
@@ -282,9 +338,13 @@ def ensure_price_history(securities: list[dict], start: date, end: date) -> list
             or first_day > start
             or last_day is None
             or last_day < expected_last_day
+            or hk_gaps
         ):
             try:
-                fetch_historical_prices(security, fetch_start, end)
+                since = fetch_start
+                if security["market"] == "HK" and first_day and first_day <= start:
+                    since = start
+                fetch_historical_prices(security, since, end)
             except MarketDataError as exc:
                 errors.append(str(exc))
     return errors
@@ -449,6 +509,7 @@ def fetch_historical_rates(currency: str, start: date, end: date) -> int:
         rows = []
     if rows:
         return _upsert_rates(currency, rows, "ecb-reference")
+    import pandas as pd
     import yfinance as yf
 
     ticker = "CNY=X" if currency == "USD" else "HKDCNY=X"

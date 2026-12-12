@@ -47,6 +47,7 @@ async function History() {
     </div>
     {trades?.length ? (
       <>
+        <small className="scroll-hint">左右滚动查看全部列 ↔</small>
         <TradeTable trades={trades.slice(0, recentTradeLimit)} />
         {olderTrades.length > 0 && (
           <details className="trade-history-older">

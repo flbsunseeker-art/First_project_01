@@ -42,7 +42,7 @@ export function DataTable({
   rows,
 }: Readonly<{ columns: string[]; rows: Array<Array<ReactNode>> }>) {
   return (
-    <div className="table-frame">
+    <div className="table-frame" tabIndex={0} role="region" aria-label={columns.slice(0, 2).join("、") + "等数据"}>
       <table>
         <thead>
           <tr>

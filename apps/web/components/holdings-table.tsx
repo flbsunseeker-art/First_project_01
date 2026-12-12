@@ -67,6 +67,7 @@ function HoldingsGroup({ market, title, rows }: { market: string; title: string;
       <div className="section-heading"><h2 id={titleId}>{title}</h2><Badge>{rows.length} 项</Badge></div>
       {rows.length ? (
         <>
+          <small className="scroll-hint">左右滚动查看全部列 ↔</small>
           <div className="holding-fixed-header" ref={header} aria-hidden="true">
             <table style={{ width: tableWidth }}><Columns /><Header /></table>
           </div>

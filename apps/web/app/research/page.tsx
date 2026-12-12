@@ -1,4 +1,3 @@
-import Link from "next/link";
 import { Suspense } from "react";
 import { LoadingPanel } from "../../components/app-shell";
 import { LoadError } from "../../components/load-state";
@@ -28,7 +27,13 @@ const strategyLabels = {
   "维持": "维持仓位",
 };
 type Strategy = { finding: string; direction: keyof typeof strategyLabels; action_label?: string; action: string; checkpoint: string };
-type Opportunity = { title: string; reasoning: string; check: string; evidence: string[] };
+type TrackedIssue = {
+  id: string; title: string; original_view: string; update: string;
+  status: "继续核实" | "部分验证" | "判断增强" | "判断减弱" | "判断改变" | "结束跟踪";
+  priority?: "重点" | "常规" | null;
+  next_check: string; evidence: string[];
+};
+type Opportunity = { title: string; reasoning: string; risk?: string; check: string; evidence: string[] };
 type Candidate = { title: string; reason: string; assets: string[]; evidence: string[] };
 type Asset = {
   key: string;
@@ -49,6 +54,8 @@ type Diagnosis = Edition & {
     total_cny: string;
     floating_pnl_cny: string;
     weekly_pnl_cny: string | null;
+    partial?: boolean;
+    expected_close?: string;
     assets: Asset[];
     markets: { market: string; position_pct: string }[];
     stock_ranks: { gains: string[]; losses: string[] };
@@ -62,6 +69,7 @@ type Diagnosis = Edition & {
     strategies: Strategy[];
     outside: Opportunity[];
     deferred?: Candidate[];
+    tracking?: TrackedIssue[];
     evidence: Record<string, Evidence>;
   };
 };
@@ -77,6 +85,17 @@ function Sources({ sources, showNotes = false }: { sources: Evidence[]; showNote
       {showNotes && source.note && <span className="diagnosis-source-note">{source.note}</span>}
     </li>)}
   </ul>;
+}
+
+function WeekSummary({ text }: { text: string }) {
+  // Only color explicit value changes and results. Cash flows stay neutral.
+  const parts = text.split(/((?:市值(?:增加|减少|上涨|下降)|(?:市场收益|市场盈亏|投资收益)为|(?:盈利|亏损))\s*[+−-]?[\d,]+(?:\.\d+)?\s*元)/g);
+  return <p>{parts.map((part, i) => {
+    if (i % 2 === 0) return part;
+    const amount = Number(part.replace(/[^\d.]/g, ""));
+    const loss = /减少|下降|亏损|[−-]/.test(part);
+    return <strong key={i} className={pnlClass(loss ? -amount : amount)}>{part}</strong>;
+  })}</p>;
 }
 
 function StockRanking({ title, keys, assets }: { title: string; keys: string[]; assets: Map<string, Asset> }) {
@@ -109,25 +128,59 @@ function CandidateReview({ items, evidence, title }: { items: Candidate[]; evide
   </details>;
 }
 
+const statusTone = {
+  "判断改变": "changed", "判断减弱": "changed", "判断增强": "confirmed",
+  "部分验证": "partial", "继续核实": "pending", "结束跟踪": "closed",
+};
+
+function TrackingList({ items, evidence }: { items: TrackedIssue[]; evidence: Record<string, Evidence> }) {
+  const focused = items.filter((issue) => issue.priority
+    ? issue.priority === "重点" : !["继续核实", "结束跟踪"].includes(issue.status));
+  const others = focused.length ? items.filter((issue) => !focused.includes(issue)) : [];
+
+  function row(issue: TrackedIssue) {
+    return <details className="tracking-row" key={issue.id} id={`track-${issue.id}`}>
+      <summary>
+        <span className="tracking-status" data-tone={statusTone[issue.status]}>{issue.status}</span>
+        <strong>{issue.title}</strong>
+        <span className="tracking-update">{issue.update}</span>
+      </summary>
+      <div className="tracking-detail">
+        {issue.next_check && <p><strong>下次验证</strong>{issue.next_check}</p>}
+        <p><strong>原判断</strong>{issue.original_view}</p>
+        <Sources sources={issue.evidence.map((id) => evidence[id])} showNotes />
+      </div>
+    </details>;
+  }
+
+  return <>
+    {(focused.length ? focused : items).map(row)}
+    {others.length > 0 && <details className="tracking-rest">
+      <summary>其他跟踪 · {others.length} 项</summary>
+      {others.map(row)}
+    </details>}
+  </>;
+}
+
 function DiagnosisReport({ report, editions }: { report: Diagnosis; editions: Edition[] }) {
   const { snapshot, analysis } = report;
   const { findings, strategies, outside, evidence } = analysis;
   const assetsByKey = new Map(snapshot.assets.map((asset) => [asset.key, asset]));
   const checked = new Set(Object.values(evidence).flatMap((item) => item.assets));
   const deferred = analysis.deferred ?? [];
-  const featured = new Set([...findings, ...deferred].flatMap((item) => item.evidence));
+  const tracking = analysis.tracking ?? [];
+  const legacyReviews = findings.filter((item) => item.previous_review);
+  const actions = new Map(strategies.map((item) => [item.finding, item]));
+  const featured = new Set([...findings, ...deferred, ...tracking, ...outside].flatMap((item) => item.evidence));
   const additional = Object.entries(evidence).filter(([id, item]) => item.assets.length && item.note && !featured.has(id));
   const delayed = snapshot.assets.filter((asset) => asset.price_date !== snapshot.end);
-  const findingsByScope = [
-    { title: "组合层面", items: findings.filter((item) => item.scope === "组合") },
-    { title: "重点个股", items: findings.filter((item) => item.scope === "个股") },
-  ];
+  const previous = editions.find((item) => item.cutoff < report.cutoff);
 
   return <>
     <div className="diagnosis-meta">
       <div>
         <Badge>第 {report.number} 期</Badge>
-        <span>{snapshot.start} 至 {snapshot.end}</span>
+        <span>{snapshot.start} 至 {snapshot.expected_close ?? snapshot.end}</span>
         <small>信息截止 {snapshot.cutoff.slice(0, 16).replace("T", " ")}（北京时间）</small>
       </div>
       {editions.length > 1 && <form action="/research" className="week-picker">
@@ -139,95 +192,93 @@ function DiagnosisReport({ report, editions }: { report: Diagnosis; editions: Ed
     </div>
 
     <Card className="diagnosis-summary">
-      <div className="section-heading"><h2>本周结论</h2></div>
-      <dl className="diagnosis-metrics">
-        <div><dt>本周盈亏 · CNY</dt><dd className={pnlClass(snapshot.weekly_pnl_cny)}>{formatMoney(snapshot.weekly_pnl_cny, { signed: true })}</dd></div>
-        <div><dt>周末持仓市值 · CNY</dt><dd>{formatMoney(snapshot.total_cny)}</dd></div>
-        <div><dt title="截至周末仍持有的资产，按市值减持仓成本计算">当前持仓盈亏 · CNY</dt><dd className={pnlClass(snapshot.floating_pnl_cny)}>{formatMoney(snapshot.floating_pnl_cny, { signed: true })}</dd></div>
-        <div><dt>账本扫描</dt><dd>{snapshot.assets.length} 项持仓</dd></div>
-      </dl>
+      <div className="section-heading"><h2>本周核心判断</h2></div>
       <div className="diagnosis-week-note">
-        <h3>本周关键变化</h3>
-        <p>{analysis.summary}</p>
+        <WeekSummary text={analysis.summary} />
+        {snapshot.partial && <p className="diagnosis-cutoff">
+          估值截至 {snapshot.end}，以下盈亏、权重和排名仅计入已确认的交易日。
+        </p>}
         {!!analysis.key_changes?.length && <ul>
           {analysis.key_changes.map((change) => <li key={change}>{change}</li>)}
         </ul>}
+        {analysis.strategy_summary && <p id="portfolio-strategies" className="diagnosis-strategy-summary">
+          <strong>接下来</strong>{analysis.strategy_summary}
+        </p>}
       </div>
-      <p className="diagnosis-rank-note">按周末股票浮盈亏金额排名，金额为人民币元。周贡献已剔除资金进出。</p>
-      <div className="diagnosis-rankings">
-        <StockRanking title="股票浮盈 Top 5" keys={snapshot.stock_ranks.gains} assets={assetsByKey} />
-        <StockRanking title="股票浮亏 Top 5" keys={snapshot.stock_ranks.losses} assets={assetsByKey} />
-      </div>
+      <dl className="diagnosis-metrics">
+        <div><dt>{snapshot.partial ? "已确认盈亏" : "本周盈亏"} · CNY</dt><dd className={pnlClass(snapshot.weekly_pnl_cny)}>{formatMoney(snapshot.weekly_pnl_cny, { signed: true })}</dd></div>
+        <div><dt>{snapshot.partial ? "持仓市值" : "周末持仓市值"} · CNY</dt><dd>{formatMoney(snapshot.total_cny)}</dd></div>
+        <div><dt title="截至估值日仍持有的资产，按市值减持仓成本计算">持仓浮盈亏 · CNY</dt><dd className={pnlClass(snapshot.floating_pnl_cny)}>{formatMoney(snapshot.floating_pnl_cny, { signed: true })}</dd></div>
+        <div><dt>账本扫描</dt><dd>{snapshot.assets.length} 项持仓</dd></div>
+      </dl>
     </Card>
 
     <Card className="diagnosis-section" id="portfolio-diagnosis">
-      <div className="section-heading"><h2>当前持仓分析与问题定位</h2></div>
+      <div className="section-heading"><h2>重点问题与调整建议</h2></div>
       <div className="diagnosis-exposure">
         <a href="#scan-coverage">账本扫描 {snapshot.assets.length} 项 · 公开资料覆盖 {checked.size} 项</a>
         {snapshot.markets.map((market) => <span key={market.market}>
           {market.market} <b>{formatPercent(market.position_pct)}</b>
         </span>)}
       </div>
-      {findingsByScope.filter(({ items }) => items.length).map(({ title, items }) => (
-        <section className="diagnosis-group" key={title}>
-          <h3>{title}</h3>
-          {items.map((finding) => (
-            <article className="diagnosis-item" id={`finding-${finding.id}`} key={finding.id}>
-              <h4>{finding.title}</h4>
-              {finding.holding_view && <p className="diagnosis-holding-view">{finding.holding_view}</p>}
-              {finding.selection_reason && <p className="finding-context"><strong>本周入选</strong> {finding.selection_reason}</p>}
-              {finding.previous_review && <p className="finding-context"><strong>上期回看</strong> {finding.previous_review}</p>}
-              <p>{finding.fact}</p>
-              <p className="diagnosis-interpretation">{finding.interpretation}</p>
-              <div className="diagnosis-item-meta">
-                {finding.assets.length > 0 && <span>{finding.assets.map((key) => assetsByKey.get(key)?.name ?? key).join("、")}</span>}
-                <a href={`#strategy-${finding.id}`}>看对应建议</a>
-              </div>
-              <Sources sources={finding.evidence.map((id) => evidence[id])} />
-            </article>
-          ))}
-        </section>
-      ))}
+      {findings.map((finding) => {
+        const strategy = actions.get(finding.id);
+        return <article className="diagnosis-item" id={`finding-${finding.id}`} key={finding.id}>
+          <div className="diagnosis-item-title"><Badge>{finding.scope}</Badge><h3>{finding.title}</h3></div>
+          {finding.holding_view && <p className="diagnosis-holding-view">{finding.holding_view}</p>}
+          {finding.selection_reason && <p className="finding-context"><strong>本周入选</strong>{finding.selection_reason}</p>}
+          <p>{finding.fact}</p>
+          <p className="diagnosis-interpretation">{finding.interpretation}</p>
+          {strategy && <div className="diagnosis-action" id={`strategy-${finding.id}`}>
+            <p><strong>{strategy.action_label || strategyLabels[strategy.direction]}</strong>{strategy.action}</p>
+            <p><strong>下一步关注</strong>{strategy.checkpoint}</p>
+          </div>}
+          {finding.assets.length > 0 && <div className="diagnosis-item-meta">
+            {finding.assets.map((key) => assetsByKey.get(key)?.name ?? key).join("、")}
+          </div>}
+          <Sources sources={finding.evidence.map((id) => evidence[id])} />
+        </article>;
+      })}
       {!findings.length && <p className="muted-copy">本周暂无需要单列的持仓问题。</p>}
+    </Card>
+
+    <Card className="diagnosis-section" id="history-review">
+      <div className="section-heading">
+        <h2>历史判断跟踪</h2>
+        {previous && <a href={`/research?cutoff=${previous.cutoff}`}>回看第 {previous.number} 期</a>}
+      </div>
+      <TrackingList items={tracking} evidence={evidence} />
+      {!tracking.length && legacyReviews.map((item) => <article className="tracking-legacy" key={item.id}>
+        <a href={`#finding-${item.id}`}>{item.title}</a><p>{item.previous_review}</p>
+      </article>)}
+      {!tracking.length && !legacyReviews.length && <p className="muted-copy">本期没有记录跨期跟踪事项。</p>}
+    </Card>
+
+    <Card className="diagnosis-section" id="market-watch">
+      <div className="section-heading"><h2>持仓之外的投资机会</h2></div>
+        {outside.length ? outside.map((item) => <article className="diagnosis-item" key={item.title}>
+          <h4>{item.title}</h4>
+          <p>{item.reasoning}</p>
+          {item.risk && <p className="opportunity-risk"><strong>反面证据</strong>{item.risk}</p>}
+          <p className="opportunity-check"><strong>下次验证</strong>{item.check}</p>
+          <Sources sources={item.evidence.map((id) => evidence[id])} />
+        </article>) : <p className="muted-copy">{analysis.outside_summary || "本期暂无值得单列的方向。"}</p>}
+        <CandidateReview title="本期比较过的其他方向" items={deferred.filter((item) => !item.assets.length)} evidence={evidence} />
+    </Card>
+
+    <Card className="diagnosis-ledger">
+      <div className="section-heading"><h2>数据与研究依据</h2></div>
+      <p className="diagnosis-rank-note">按 {snapshot.end} 的股票浮盈亏金额排名，金额为人民币元。周贡献已剔除资金进出。</p>
+      <div className="diagnosis-rankings">
+        <StockRanking title="股票浮盈 Top 5" keys={snapshot.stock_ranks.gains} assets={assetsByKey} />
+        <StockRanking title="股票浮亏 Top 5" keys={snapshot.stock_ranks.losses} assets={assetsByKey} />
+      </div>
       <CandidateReview title="其他持仓的取舍依据" items={deferred.filter((item) => item.assets.length)} evidence={evidence} />
       {additional.length > 0 && <details className="diagnosis-secondary">
         <summary>其他已核实的持仓动态</summary>
         <Sources sources={additional.map(([, source]) => source)} showNotes />
       </details>}
-    </Card>
-
-    <Card className="diagnosis-section" id="portfolio-strategies">
-      <div className="section-heading"><h2>后续调整建议</h2></div>
-      <section className="diagnosis-group">
-        <h3>现有持仓</h3>
-        <p className="diagnosis-strategy-summary">{analysis.strategy_summary}</p>
-        {strategies.map((strategy) => (
-          <article className="diagnosis-item" id={`strategy-${strategy.finding}`} key={strategy.finding}>
-            <div className="diagnosis-item-title">
-              <Badge>
-                {strategy.action_label || strategyLabels[strategy.direction]}
-              </Badge>
-              <h4><a href={`#finding-${strategy.finding}`}>{findings.find((item) => item.id === strategy.finding)?.title}</a></h4>
-            </div>
-            <p>{strategy.action}</p>
-            <p className="diagnosis-interpretation"><strong>下一步关注</strong> {strategy.checkpoint}</p>
-          </article>
-        ))}
-      </section>
-      <section className="diagnosis-group" id="market-watch">
-        <h3>持仓之外</h3>
-        {outside.length ? outside.map((item) => <article className="diagnosis-item" key={item.title}>
-          <h4>{item.title}</h4>
-          <p>{item.reasoning}</p>
-          <p className="diagnosis-interpretation"><strong>研究条件</strong> {item.check}</p>
-          <Sources sources={item.evidence.map((id) => evidence[id])} />
-        </article>) : <p className="muted-copy">{analysis.outside_summary || "本期暂无值得单列的方向。"}</p>}
-        <CandidateReview title="本期比较过的其他方向" items={deferred.filter((item) => !item.assets.length)} evidence={evidence} />
-      </section>
-    </Card>
-
-    <Card className="diagnosis-ledger">
-      <details>
+      <details className="diagnosis-secondary">
         <summary id="scan-coverage">本期扫描明细 · {snapshot.assets.length} 项持仓</summary>
         <p>账本估值截至 {snapshot.end}。本期另核对了 {checked.size} 项持仓的公开披露。</p>
         {delayed.length > 0 && <p>{delayed.length} 项持仓沿用最近可用的净值或行情，日期见明细。</p>}
@@ -251,8 +302,8 @@ async function ResearchContent({ searchParams }: { searchParams: ResearchParams 
   const { cutoff } = await searchParams;
   const query = cutoff ? "?" + new URLSearchParams({ cutoff }) : "";
   const archive = await apiGet<Archive>("/api/v1/research/diagnosis" + query).catch(() => null);
-  if (!archive) return <Card><LoadError message="周报暂时无法读取。" />{cutoff && <Link href="/research">查看最新周报</Link>}</Card>;
-  if (!archive.report) return <Card><p>首期周报尚未发布。</p></Card>;
+  if (!archive) return <Card><LoadError message="周报暂时无法读取。" />{cutoff && <a href="/research">查看最新周报</a>}</Card>;
+  if (!archive.report) return <Card><p>首期周报尚未发布。在本项目对话中说「帮我生成最新一期投资诊断周报」即可开始。</p></Card>;
   return <DiagnosisReport report={archive.report} editions={archive.editions} />;
 }
 

@@ -12,7 +12,7 @@ from apps.api.routers.v1 import router as v1_router
 from apps.api.services import market_refresh
 
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 
 
 @asynccontextmanager

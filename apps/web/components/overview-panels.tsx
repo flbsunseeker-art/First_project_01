@@ -1,18 +1,20 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiGet, apiSend } from "../lib/api";
 import { formatMoney, formatPercent, pnlClass, toNumber } from "../lib/format";
-import type { BenchmarkComparison, MarketRefresh, Overview, PerformanceHistory, ReturnPeriod } from "../lib/types";
+import type { BenchmarkComparison, Contribution, MarketRefresh, Overview, PerformanceHistory, ReturnPeriod } from "../lib/types";
+import { LoadError } from "./load-state";
 import { SeriesChart } from "./series-chart";
 import { Badge, Card } from "./ui";
 
 const periods: { id: ReturnPeriod; label: string }[] = [
-  { id: "today", label: "今日" },
-  { id: "year", label: "本年" },
-  { id: "last_year", label: "去年" },
+  { id: "today", label: "今天" },
+  { id: "quarter", label: "本季度" },
+  { id: "half_year", label: "近半年" },
   { id: "rolling_year", label: "近一年" },
+  { id: "year", label: "今年" },
 ];
 
 const indices = [
@@ -34,11 +36,73 @@ function monthsBefore(date: string, months: number) {
   return new Date(Date.UTC(year, targetMonth, Math.min(day, lastDay))).toISOString().slice(0, 10);
 }
 
+function ContributionPanel({ items, label, source, pnl, showYear, weekend }: {
+  items?: Contribution[] | null; label: string; source?: string; pnl?: string | null; showYear?: () => void;
+  weekend: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const rows = items ?? [];
+  const gains = rows.filter((item) => Number(item.pnl) > 0);
+  const losses = rows.filter((item) => Number(item.pnl) < 0);
+  const flat = rows.filter((item) => Number(item.pnl) === 0);
+  const maximum = Math.max(...rows.map((item) => Math.abs(Number(item.pnl))), 0);
+  const canExpand = gains.length > 5 || losses.length > 5 || flat.length > 0;
+
+  function column(title: string, group: Contribution[]) {
+    return <section aria-label={title}>
+      <h3>{title}<small>{group.length} 项</small></h3>
+      {group.length === 0 ? <p className="muted-copy">这段时间没有{title}。</p> : <ol>
+        {(expanded ? group : group.slice(0, 5)).map((item) => (
+          <li key={item.id}>
+            <div className="contribution-name"><span title={item.name}>{item.name}</span>
+              <small>{item.market} · {item.code}</small></div>
+            <div className={`contribution-track ${pnlClass(item.pnl)}`} aria-hidden="true">
+              <i style={{ width: `${Math.abs(Number(item.pnl)) / maximum * 100}%` }} />
+            </div>
+            <strong className={pnlClass(item.pnl)}>{formatMoney(item.pnl, { signed: true })}</strong>
+          </li>
+        ))}
+      </ol>}
+    </section>;
+  }
+
+  return <Card className="contributions">
+    <div className="section-heading">
+      <h2>收益来源分析</h2>
+      <span aria-live="polite">{label} · {source} · 人民币</span>
+    </div>
+    {!items ? <div className="contribution-empty">
+      <span>{weekend ? "今天是周末，切换周期可查看已确认的收益来源。" :
+        pnl == null ? `${label}暂无可核算的收益，待估值完整后显示。` :
+        "明细缺少核算数据或与区间收益不符，暂不展示排名。"}</span>
+      {showYear && <button type="button" className="button button-ghost" onClick={showYear}>查看今年收益</button>}
+    </div> : <>
+      <div id="contribution-details">
+        <div className="contribution-grid">
+          {column("正贡献", gains)}
+          {column("负贡献", losses)}
+        </div>
+        {expanded && flat.length > 0 && <p className="flat-contributions">
+          零贡献 · {flat.map((item) => `${item.name}（${item.market} · ${item.code}）`).join("、")}
+        </p>}
+      </div>
+      <div className="contribution-footer">
+        <span>{expanded ? "全部贡献" : "每组最多显示前 5 项"} · 含期内清仓，已剔除资金进出</span>
+        {canExpand && <button className="button button-ghost" type="button" aria-expanded={expanded}
+          aria-controls="contribution-details" onClick={() => setExpanded(!expanded)}>
+          {expanded ? "收起明细" : `查看全部 ${rows.length} 项`}
+        </button>}
+      </div>
+    </>}
+  </Card>;
+}
+
 export function OverviewMetrics({
   snapshot, history,
 }: { snapshot: Overview; history: PerformanceHistory | null }) {
   const router = useRouter();
-  const [period, setPeriod] = useState<ReturnPeriod>("today");
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [period, setPeriod] = useState<ReturnPeriod>("quarter");
   const [refresh, setRefresh] = useState<MarketRefresh | null>(null);
   const [statusUnavailable, setStatusUnavailable] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -117,22 +181,68 @@ export function OverviewMetrics({
   const label = periods.find((item) => item.id === period)!.label;
   const pnl = realtime ? live.today_pnl_cny : selected?.pnl;
   const rate = realtime ? live.today_pnl_pct : selected?.return_pct;
+  const weekend = period === "today" && pnl == null && !!history &&
+    [0, 6].includes(new Date(history.as_of).getUTCDay());
   const periodSource = realtime ? live.valuation_date : selected?.from_date && selected.through
     ? `${selected.partial ? "部分区间 · " : ""}${selected.from_date}${selected.through === selected.from_date ? "" : ` 至 ${selected.through}`}`
-    : "暂无区间数据";
+    : weekend ? "周末休市" : "暂无区间数据";
   const refreshing = starting || (!statusUnavailable && (!refresh || refresh.status === "running"));
+  const through = refresh?.complete_through ?? loadedThrough;
+  const warnings = refresh?.warnings ?? [];
+  const waitingForNav = warnings.some((item) => item.includes("只基金的当日净值"));
+  const state = refreshing ? "更新中" : statusUnavailable ? "状态未知" : refresh?.status === "offline" ? "离线"
+    : refresh?.status === "failed" ? "更新失败" : waitingForNav ? "待补净值"
+    : refresh?.status === "partial" ? "部分待更新" : through ? "已更新" : "查看详情";
   const message = refreshing
     ? (refresh?.phase === "history" ? "正在补齐收盘快照和每日收益…" : "正在核对最新行情及基金净值…")
     : statusUnavailable ? "暂时无法读取刷新状态。"
     : refresh?.status === "offline" ? "离线模式 · 使用本地数据。"
     : refresh?.status === "ok" ? "行情刷新已完成。"
     : refresh?.status === "idle" ? "可手动刷新行情。"
-    : live ? "本次刷新有部分数据未能更新。"
+    : waitingForNav && live ? "部分基金净值尚未取得，收益只算到最近的完整收盘日。"
+    : live ? "部分数据未能更新，详见下方说明。"
     : snapshot.snapshot_date ? "暂未取得完整的新估值，已保留最近完整快照。"
     : "暂未取得可用的组合估值。";
 
   return (
     <section aria-label="资产指标">
+      <header className="page-heading home-heading">
+        <h1>持仓总览</h1>
+        <div className="market-tools">
+          <button className="market-status" type="button" aria-haspopup="dialog"
+            data-tone={refreshing ? "busy" : statusUnavailable || warnings.length ? "warn" : "normal"}
+            onClick={() => dialog.current?.showModal()} title="查看刷新详情">
+            <span aria-live="polite">{through && `收盘至 ${through.slice(5)} · `}{state}</span>
+            <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor">
+              <path d="m6 3 5 5-5 5" strokeWidth="1.6" />
+            </svg>
+          </button>
+          {refresh?.status !== "offline" && <button type="button" className="market-retry"
+            disabled={refreshing} onClick={() => void retry()} aria-label="刷新行情" title="刷新行情">
+            <svg width="16" height="16" aria-hidden="true" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M20 4v6h-6M4 20v-6h6M20 10a8 8 0 0 0-14-3M4 14a8 8 0 0 0 14 3" />
+            </svg>刷新
+          </button>}
+        </div>
+      </header>
+      <dialog ref={dialog} aria-labelledby="market-title" className="market-dialog"
+        onClick={(event) => { if (event.target === event.currentTarget) dialog.current?.close(); }}>
+        <div>
+          <div className="section-heading">
+            <h2 id="market-title">刷新详情</h2>
+            <button type="button" aria-label="关闭刷新详情" onClick={() => dialog.current?.close()}>×</button>
+          </div>
+          <p role="status">{message}</p>
+          <dl>
+            <dt>持仓估值</dt><dd>{source}</dd>
+            <dt>完整收盘快照</dt><dd>{through ?? "暂无"}</dd>
+            <dt>最近刷新</dt><dd>{refresh?.finished_at?.replace("T", " ") ?? (refreshing ? "进行中" : "暂无")}</dd>
+          </dl>
+          {!!warnings.length && <ul>{warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>}
+          <small>启动后会在后台补算缺失的交易日。行情或净值到齐后，也可点「刷新」重新核算。</small>
+        </div>
+      </dialog>
       <div className="metric-grid overview-metrics">
         {[
           { label: "总资产市值", value: formatMoney(overview.total_market_value_cny), tone: null },
@@ -163,19 +273,9 @@ export function OverviewMetrics({
           <small>{periodSource}</small>
         </Card>
       </div>
-      <div className="overview-sync" role="status">
-        <span>{message}</span>
-        {refresh?.complete_through && <small>收盘快照至 {refresh.complete_through}</small>}
-        {!refreshing && refresh?.status !== "offline" && (
-          <button className="button button-ghost" type="button" onClick={() => void retry()}>刷新行情</button>
-        )}
-        {!refreshing && Boolean(refresh?.warnings.length) && (
-          <details>
-            <summary>查看刷新详情</summary>
-            <ul>{refresh?.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
-          </details>
-        )}
-      </div>
+      <ContributionPanel key={period} items={realtime ? live.today_contributions : selected?.contributions}
+        label={label} source={periodSource} pnl={pnl} weekend={weekend}
+        showYear={period !== "year" && history?.periods.year.contributions ? () => setPeriod("year") : undefined} />
     </section>
   );
 }
@@ -212,7 +312,35 @@ export function ValueChart({ history }: { history: PerformanceHistory }) {
   );
 }
 
-export function BenchmarkChart({ comparison }: { comparison: BenchmarkComparison }) {
+export function BenchmarkPanel({ initial }: { initial: BenchmarkComparison | null }) {
+  const [result, setResult] = useState<{
+    initial: BenchmarkComparison; comparison: BenchmarkComparison | null;
+  } | null>(null);
+  useEffect(() => {
+    if (!initial?.needs_refresh) return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(32_000)]);
+    void apiGet<BenchmarkComparison>("/api/v1/analytics/benchmarks", signal)
+      .catch(() => null)
+      .then((comparison) => {
+        if (!controller.signal.aborted) setResult({ initial, comparison });
+      });
+    return () => controller.abort();
+  }, [initial]);
+
+  // A navigation or ledger refresh must never reuse a previous snapshot's response.
+  const resolved = result?.initial === initial ? result : null;
+  const comparison = resolved?.comparison?.points.length ? resolved.comparison : initial;
+  if (comparison?.points.length) return <BenchmarkChart comparison={comparison} />;
+  return <Card className="chart-card">
+    <h2>持仓组合与指数对比</h2>
+    {initial?.needs_refresh && !resolved
+      ? <p className="muted-copy" role="status">正在更新指数收盘数据…</p>
+      : <LoadError message={initial ? "指数行情或共同区间数据不足。" : "指数数据暂不可用。"} />}
+  </Card>;
+}
+
+function BenchmarkChart({ comparison }: { comparison: BenchmarkComparison }) {
   const [enabled, setEnabled] = useState({ csi300: true, csi500: true });
   const selected = indices.filter((item) => enabled[item.id]);
   const last = comparison.points.at(-1);

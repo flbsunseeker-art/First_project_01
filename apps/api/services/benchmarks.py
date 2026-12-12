@@ -125,7 +125,7 @@ def _refresh(start: str, end: str) -> None:
             _logger.warning("Could not refresh benchmark %s: %s", code, exc)
 
 
-def get_comparison(report: dict) -> dict:
+def get_comparison(report: dict, *, cached_only: bool = False) -> dict:
     from apps.api.services.performance import compare
 
     days = [day for day in report["days"] if day["status"] == "ok"]
@@ -134,7 +134,11 @@ def get_comparison(report: dict) -> dict:
     start = report["fund_coverage_from"] or days[0]["date"]
     end = days[-1]["date"]
     result = compare(report, cached(start, end))
-    if not result["points"] or result["through"] != end:
+    needs_quotes = not result["points"] or result["through"] != end
+    if cached_only:
+        # Never make a server-rendered page wait for external index providers.
+        return {**result, "needs_refresh": needs_quotes and not settings.offline_mode}
+    if needs_quotes:
         refresh(start, end)
         result = compare(report, cached(start, end))
     return result

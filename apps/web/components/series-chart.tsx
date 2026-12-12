@@ -11,6 +11,26 @@ export type ChartPoint = {
 };
 export type ChartSeries = { label: string; color: string };
 
+// Monotone cubic interpolation. Each close is a knot, with no overshoot or bridging of gaps.
+function seriesPath(xs: number[], ys: (number | null)[]) {
+  const slopes = ys.map((y, i) => {
+    const next = ys[i + 1];
+    return y == null || next == null || xs[i + 1] <= xs[i] ? null : (next - y) / (xs[i + 1] - xs[i]);
+  });
+  function tangent(i: number) {
+    const left = slopes[i - 1], right = slopes[i];
+    if (left == null || right == null) return left ?? right ?? 0;
+    return left * right <= 0 ? 0 : 2 * left * right / (left + right);
+  }
+  return ys.map((y, i) => {
+    if (y == null) return "";
+    const prev = ys[i - 1];
+    if (prev == null || slopes[i - 1] == null) return `M${xs[i]} ${y}`;
+    const dx = (xs[i] - xs[i - 1]) / 3;
+    return `C${xs[i - 1] + dx} ${prev + tangent(i - 1) * dx} ${xs[i] - dx} ${y - tangent(i) * dx} ${xs[i]} ${y}`;
+  }).join(" ");
+}
+
 export function SeriesChart({
   points, series, unit = "cny", bars = false, label, markerDate,
 }: {
@@ -126,14 +146,10 @@ export function SeriesChart({
             y={Math.min(y(value), y(0))} height={Math.max(2, Math.abs(y(value) - y(0)))}
             rx={2} fill={value > 0 ? "var(--profit-red)" : value < 0 ? "var(--loss-green)" : "var(--text-muted)"} />;
         }) : series.map((item, seriesIndex) => {
-          let path = "";
-          let connected = false;
-          points.forEach((point, i) => {
+          const path = seriesPath(xs, points.map((point) => {
             const value = point.values[seriesIndex];
-            if (value === null || value === undefined) { connected = false; return; }
-            path += `${connected ? "L" : "M"} ${xs[i]} ${y(value)} `;
-            connected = true;
-          });
+            return value == null ? null : y(value);
+          }));
           return <g key={item.label}>
             <path className="series-line" d={path} stroke={item.color} />
             {points.length === 1 && points[0].values[seriesIndex] !== null &&

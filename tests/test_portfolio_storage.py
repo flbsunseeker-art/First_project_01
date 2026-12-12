@@ -10,7 +10,7 @@ from apps.api.adapters import market_data
 from apps.api.domain import ledger
 from apps.api.repositories import storage
 from apps.api.routers import v1
-from apps.api.services import csv_io, funds, valuation
+from apps.api.services import csv_io, funds, performance, valuation
 
 
 class PortfolioTestCase(unittest.TestCase):
@@ -39,6 +39,16 @@ class PortfolioTestCase(unittest.TestCase):
                 (security_id, day, str(price)),
             )
             conn.commit()
+
+    def test_unchanged_ledger_skips_schema_work_but_replacement_is_initialized(self):
+        with patch.object(storage, "_initialize_database", wraps=storage._initialize_database) as init:
+            storage.ensure_database()
+            storage.ensure_database()
+            self.assertEqual(init.call_count, 1)
+            storage.DB_FILE.rename(storage.DB_FILE.with_suffix(".previous.db"))
+            storage.ensure_database()
+            self.assertEqual(init.call_count, 2)
+            self.assertEqual(storage.get_setting("schema_version"), storage.SCHEMA_VERSION)
 
     def test_legacy_holdings_migrate_to_opening_positions(self):
         conn = sqlite3.connect(storage.DB_FILE)
@@ -274,6 +284,10 @@ class PortfolioTestCase(unittest.TestCase):
                 (plan_id,),
             ).fetchone()["n"]
         self.assertEqual(executions, 2)
+        for day in (17, 18):
+            valuation._save_snapshot(valuation.value_portfolio(date(2026, 9, day)))
+        period = performance.history(date(2026, 9, 18))["periods"]["today"]
+        self.assertEqual(period["contributions"][0]["pnl"], Decimal("25"))
 
     def test_refreshing_one_fund_does_not_suppress_other_fund_navs(self):
         first_id = ledger.create_security("FUND", "003547", "鹏华丰禄债券")
@@ -344,6 +358,11 @@ class PortfolioTestCase(unittest.TestCase):
         self.assertEqual(snapshot["external_flow_cny"], 200)
         self.assertEqual(snapshot["buy_flow_cny"], 0)
         self.assertEqual(snapshot["daily_pnl_cny"], 100)
+        valuation._save_snapshot(snapshot)
+        with storage.get_connection() as conn:
+            conn.execute("UPDATE market_prices SET close_price = '102' WHERE price_date='2026-09-18'")
+        period = performance.history(date(2026, 9, 18))["periods"]["year"]
+        self.assertEqual(period["contributions"][0]["pnl"], 100)
 
         ledger.record_trade(stock_id, "2026-09-18", "SELL", 2, 110)
         self.assertEqual(ledger.calculate_positions("2026-09-18")[stock_id].shares, 10)
@@ -374,6 +393,9 @@ class PortfolioTestCase(unittest.TestCase):
         self.assertEqual(snapshot["total_market_value_cny"], Decimal("1500.00"))
         self.assertEqual(snapshot["external_flow_cny"], Decimal("500"))
         self.assertEqual(snapshot["daily_pnl_cny"], Decimal("0.00"))
+        valuation._save_snapshot(snapshot)
+        period = performance.history(date(2026, 9, 21))["periods"]["today"]
+        self.assertEqual([item["pnl"] for item in period["contributions"]], [0, 0])
 
     def test_asset_value_trends_keep_stocks_and_funds_separate(self):
         storage.ensure_database()
@@ -501,6 +523,71 @@ class PortfolioTestCase(unittest.TestCase):
         valuation.backfill_snapshots(date(2026, 1, 5), date(2026, 1, 5))
         self.assertEqual(len(valuation.get_daily_returns()), 2)
 
+    def test_period_contributions_include_round_trips_sold_out_and_live(self):
+        stock = ledger.create_security("A", "600001", "期初资产")
+        etf = ledger.create_security("A", "510001", "当日清仓", asset_type="ETF")
+        fund = ledger.create_security("FUND", "000001", "当日新增", asset_type="MUTUAL_FUND")
+        ledger.record_trade(stock, "2025-12-31", "BUY", 10, 130)
+        self.seed_price(stock, "2025-12-31", 100)
+        valuation._save_snapshot(valuation.value_portfolio(date(2025, 12, 31)))
+        day = date(2026, 1, 5)
+        ledger.record_trade(stock, day, "SELL", 10, 110)
+        ledger.record_trade(etf, day, "BUY", 100, 2)
+        ledger.record_trade(etf, day, "SELL", 100, "1.25")
+        ledger.record_trade(fund, day, "BUY", 20, 2)
+        self.seed_price(fund, day.isoformat(), "2.50")
+        expected = {stock: 100, etf: -75, fund: 10}
+        with patch.object(valuation, "date", wraps=date) as clock:
+            clock.today.return_value = day
+            current = valuation.current_valuation(cached_only=True)
+        self.assertEqual(current["today_pnl_cny"], 35)
+        self.assertEqual({r["id"]: r["pnl"] for r in current["today_contributions"]}, expected)
+        valuation._save_snapshot(valuation.value_portfolio(day))
+        report = performance.history(day)["periods"]
+        self.assertIsNone(report["last_year"]["contributions"])
+        for period in (report["today"], report["year"], report["rolling_year"],
+                       performance.history(date(2027, 1, 1))["periods"]["last_year"]):
+            self.assertEqual(period["pnl"], 35)
+            self.assertEqual({r["id"]: r["pnl"] for r in period["contributions"]}, expected)
+        with storage.get_connection() as conn:
+            conn.execute("UPDATE daily_portfolio_snapshots SET daily_pnl_cny='36' WHERE snapshot_date=?", (day.isoformat(),))
+        self.assertIsNone(performance.history(day)["periods"]["year"]["contributions"])
+
+    def test_period_splits_at_a_new_pnl_baseline(self):
+        sid = ledger.create_security("A", "600001", "重新建基准")
+        ledger.record_trade(sid, "2026-01-05", "BUY", 10, 10)
+        for d, mark in [(5, 10), (6, 12), (7, 35), (8, 34)]:
+            day = date(2026, 1, d)
+            self.seed_price(sid, day.isoformat(), mark)
+            snap = valuation.value_portfolio(day)
+            if d == 7:
+                snap["daily_pnl_cny"] = None
+            valuation._save_snapshot(snap)
+        period = performance.history(date(2026, 1, 8))["periods"]["year"]
+        self.assertTrue(period["partial"])
+        self.assertEqual(period["pnl"], 10)
+        self.assertEqual(period["contributions"][0]["pnl"], 10)
+
+    def test_contributions_use_trade_date_fx_and_withhold_on_missing_fx(self):
+        sid = ledger.create_security("US", "DEMO", "测试外币")
+        with storage.get_connection() as conn:
+            conn.executemany(
+                """INSERT INTO exchange_rates (currency, rate_date, cny_rate, source, status, fetched_at)
+                   VALUES ('USD', ?, ?, 'test', 'ok', '2026-01-07')""",
+                [("2026-01-05", "7"), ("2026-01-06", "7.1"), ("2026-01-07", "7.2")],
+            )
+        ledger.record_trade(sid, "2026-01-05", "BUY", 2, 100)
+        ledger.record_trade(sid, "2026-01-06", "BUY", 1, 100)
+        for d in (5, 6, 7):
+            day = date(2026, 1, d)
+            self.seed_price(sid, day.isoformat(), 100)
+            valuation._save_snapshot(valuation.value_portfolio(day))
+        period = performance.history(day)["periods"]["year"]
+        self.assertEqual(period["contributions"][0]["pnl"], Decimal("50"))
+        with storage.get_connection() as conn:
+            conn.execute("UPDATE exchange_rates SET rate_date='2027' || substr(rate_date, 5) WHERE rate_date < '2026-01-07'")
+        self.assertIsNone(performance.history(day)["periods"]["year"]["contributions"])
+
     def test_missing_market_data_records_incomplete_status(self):
         storage.ensure_database()
         security_id = ledger.create_security("A", "600001", "缺行情测试", "银行")
@@ -602,10 +689,11 @@ class PortfolioTestCase(unittest.TestCase):
 
     def test_a_share_etf_history_uses_etf_specific_source(self):
         import akshare as ak
+        import pandas as pd
 
         original_etf_history = ak.fund_etf_hist_sina
         original_stock_history = ak.stock_zh_a_hist
-        ak.fund_etf_hist_sina = lambda symbol: market_data.pd.DataFrame(
+        ak.fund_etf_hist_sina = lambda symbol: pd.DataFrame(
             [
                 {"date": "2026-01-01", "close": 1.20},
                 {"date": "2026-01-02", "close": 1.23},
@@ -629,9 +717,10 @@ class PortfolioTestCase(unittest.TestCase):
 
     def test_mutual_fund_history_uses_nav_source(self):
         import akshare as ak
+        import pandas as pd
 
         original_fund_history = ak.fund_open_fund_info_em
-        ak.fund_open_fund_info_em = lambda **kwargs: market_data.pd.DataFrame(
+        ak.fund_open_fund_info_em = lambda **kwargs: pd.DataFrame(
             [
                 {"净值日期": "2026-09-17", "单位净值": 2.1},
                 {"净值日期": "2026-09-18", "单位净值": 2.2},

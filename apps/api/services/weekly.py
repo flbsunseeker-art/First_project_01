@@ -312,7 +312,7 @@ def attribution(conn, start, end, before, after):
             amount if t["side"] == "SELL" else -amount
         )
     external_flows = valuation._external_flows_by_security(
-        conn, date.fromisoformat(end), date.fromisoformat(start)
+        conn, date.fromisoformat(end), date.fromisoformat(start), archived_marks=True
     )
     for sid, amount in external_flows.items():
         values[sid] = values.get(sid, D(0)) - amount

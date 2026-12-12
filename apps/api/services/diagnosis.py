@@ -5,11 +5,12 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 import json
+import sqlite3
 from typing import Literal
 
 from pydantic import AnyHttpUrl, BaseModel, Field
 
-from apps.api.core.market_time import SHANGHAI
+from apps.api.core.market_time import SHANGHAI, portfolio_closed_through
 from apps.api.repositories import storage
 from apps.api.services import exposure, weekly
 
@@ -46,6 +47,7 @@ class Strategy(BaseModel):
 class Opportunity(BaseModel):
     title: str
     reasoning: str
+    risk: str = ""
     check: str
     evidence: list[str] = Field(min_length=1)
 
@@ -57,6 +59,17 @@ class DeferredCandidate(BaseModel):
     evidence: list[str] = Field(min_length=1)
 
 
+class TrackedIssue(BaseModel):
+    id: str = Field(pattern=r"^[a-z][a-z0-9-]*$")
+    title: str = Field(min_length=1)
+    original_view: str = Field(min_length=1)
+    update: str = Field(min_length=1)
+    status: Literal["继续核实", "部分验证", "判断增强", "判断减弱", "判断改变", "结束跟踪"]
+    priority: Literal["重点", "常规"] | None = None
+    next_check: str = ""
+    evidence: list[str] = Field(default_factory=list)
+
+
 class Analysis(BaseModel):
     summary: str
     strategy_summary: str
@@ -64,8 +77,9 @@ class Analysis(BaseModel):
     key_changes: list[str] = Field(default_factory=list, max_length=3)
     findings: list[Finding] = Field(max_length=6)
     strategies: list[Strategy]
-    outside: list[Opportunity] = Field(max_length=2)
+    outside: list[Opportunity] = Field(max_length=3)
     deferred: list[DeferredCandidate] = Field(default_factory=list)
+    tracking: list[TrackedIssue] = Field(default_factory=list)
     evidence: dict[str, Evidence]
 
 
@@ -87,8 +101,12 @@ def scan_week(cutoff_day: date) -> dict:
     if cutoff_day.weekday() != 6:
         raise ValueError("周报截止日期须为北京时间周日")
     period_start = cutoff_day - timedelta(days=6)
-    cutoff = datetime.combine(cutoff_day, datetime.min.time(), SHANGHAI)
     expected_close = cutoff_day - timedelta(days=2)
+    now = datetime.now(SHANGHAI)
+    if expected_close > portfolio_closed_through(now):
+        raise ValueError("本期周五尚未完成跨市场收盘")
+    # A Saturday edition uses the Sunday archive key, but never a future research cutoff.
+    cutoff = min(datetime.combine(cutoff_day, datetime.min.time(), SHANGHAI), now.replace(second=0, microsecond=0))
     storage.ensure_database()
     with storage.get_connection() as conn:
         conn.execute("BEGIN")
@@ -97,7 +115,11 @@ def scan_week(cutoff_day: date) -> dict:
                WHERE snapshot_date >= ? AND snapshot_date < ? ORDER BY snapshot_date""",
             (period_start.isoformat(), cutoff_day.isoformat()),
         ).fetchall()
-        complete = [row for row in snapshots if row["status"] == "ok" and row["is_final"]]
+        complete = []
+        for row in snapshots:
+            if row["status"] != "ok" or not row["is_final"]:
+                break
+            complete.append(row)
         if not complete:
             raise ValueError("当周还没有完整的估值快照")
         latest = complete[-1]
@@ -110,13 +132,20 @@ def scan_week(cutoff_day: date) -> dict:
             (period_start.isoformat(),),
         ).fetchone()
         contributions = {}
+        closed_contributions = []
         pnl = None
-        if previous and len(complete) == len(snapshots) and end == expected_close.isoformat():
+        if previous:
             start = previous["snapshot_date"]
             contributions = weekly.attribution(conn, start, end, weekly.positions(conn, start), positions)
             candidate = Decimal(latest["cumulative_pnl_cny"]) - Decimal(previous["cumulative_pnl_cny"])
             if contributions and abs(sum(contributions.values()) - candidate) <= Decimal("0.01"):
                 pnl = candidate
+                closed_contributions = [
+                    {"key": f"{s['market']}:{s['code']}", "name": s["name"],
+                     "weekly_pnl_cny": contributions[s["id"]]}
+                    for s in conn.execute("SELECT id, market, code, name FROM securities")
+                    if s["id"] in contributions and s["id"] not in positions
+                ]
             else:
                 contributions = {}
 
@@ -155,8 +184,11 @@ def scan_week(cutoff_day: date) -> dict:
         "cutoff": cutoff.isoformat(),
         "start": period_start.isoformat(),
         "end": end,
+        "expected_close": expected_close.isoformat(),
+        "partial": end < expected_close.isoformat(),
         "total_cny": total,
         "weekly_pnl_cny": pnl,
+        "closed_contributions": closed_contributions,
         "floating_pnl_cny": Decimal(latest["unrealized_pnl_cny"]),
         "markets": allocation["market"],
         "themes": allocation["industry"],
@@ -167,17 +199,89 @@ def scan_week(cutoff_day: date) -> dict:
     }
 
 
-def _validate_analysis(cutoff_day: date, snapshot: dict, analysis: Analysis) -> None:
+def _previous(conn, cutoff_day: date) -> dict | None:
+    row = conn.execute(
+        "SELECT cutoff, payload FROM diagnosis_editions WHERE cutoff < ? ORDER BY cutoff DESC LIMIT 1",
+        (cutoff_day.isoformat(),),
+    ).fetchone()
+    return {"cutoff": row[0], **json.loads(row[1])} if row else None
+
+
+def _open_issues(previous: dict | None) -> dict:
+    if not previous:
+        return {}
+    return {
+        item["id"]: item for item in previous["analysis"].get("tracking", [])
+        if item["status"] != "结束跟踪"
+    }
+
+
+def research_context(cutoff_day: date) -> dict:
+    """Keep the weekly return window separate from changes since the last actual edition."""
+    result = scan_week(cutoff_day)
+    with weekly.archive() as conn:
+        _ensure_diagnosis_archive(conn)
+        previous = _previous(conn, cutoff_day)
+        # Review recurring theses only after independent discovery. Never read later issues.
+        result["recent_opportunities"] = [
+            {"cutoff": day, "titles": [item["title"] for item in json.loads(payload)["analysis"]["outside"]]}
+            for day, payload in conn.execute(
+                "SELECT cutoff, payload FROM diagnosis_editions WHERE cutoff < ? ORDER BY cutoff DESC LIMIT 3",
+                (cutoff_day.isoformat(),),
+            )
+        ]
+    since = (date.fromisoformat(result["start"]) - timedelta(days=1)).isoformat()
+    if previous:
+        since = previous["snapshot"]["end"]
+        result["previous_review"] = {
+            **previous["analysis"],
+            "cutoff": previous["cutoff"],
+            "assets": previous["snapshot"]["assets"],
+            "tracking": list(_open_issues(previous).values()),
+        }
+    with storage.get_connection() as conn:
+        changes = conn.execute(
+            """SELECT events.*, s.market, s.code, s.name, s.currency FROM (
+                 SELECT t.trade_date day, t.security_id, CASE WHEN p.trade_id IS NULL THEN t.side ELSE '定投' END kind,
+                        t.shares, t.price FROM effective_trades t LEFT JOIN fund_plan_executions p ON p.trade_id=t.id
+                 UNION ALL SELECT effective_date, security_id, '校准', shares, NULL FROM position_reconciliations
+                 UNION ALL SELECT start_date, security_id, '期初', shares, NULL FROM opening_positions
+               ) events JOIN securities s ON events.security_id = s.id
+               WHERE day > ? AND day <= ? ORDER BY day, security_id""",
+            (since, result["end"]),
+        ).fetchall()
+    result["ledger_changes"] = {
+        "after": since, "through": result["end"], "events": [dict(row) for row in changes],
+    }
+    return result
+
+
+def _validate_analysis(cutoff_day: date, snapshot: dict, analysis: Analysis, previous: dict | None = None) -> None:
     assets = {asset["key"] for asset in snapshot["assets"]}
+    if len({item.title.strip() for item in analysis.outside}) != len(analysis.outside):
+        raise ValueError("持仓外机会名称重复")
     finding_ids = {finding.id for finding in analysis.findings}
     if len(finding_ids) != len(analysis.findings) or sorted(finding_ids) != sorted(
         strategy.finding for strategy in analysis.strategies
     ):
         raise ValueError("每条诊断须对应一条调整建议")
     for evidence in analysis.evidence.values():
-        if evidence.published_on >= cutoff_day or set(evidence.assets) - assets:
+        if (evidence.published_on >= cutoff_day
+                or ("cutoff" in snapshot and evidence.published_on > datetime.fromisoformat(snapshot["cutoff"]).date())
+                or set(evidence.assets) - assets):
             raise ValueError(f"披露日期或覆盖标的无效：{evidence.title}")
-    for item in [*analysis.findings, *analysis.outside, *analysis.deferred]:
+    open_issues = _open_issues(previous)
+    ids = {item.id for item in analysis.tracking}
+    if len(ids) != len(analysis.tracking):
+        raise ValueError("跟踪事项 ID 重复")
+    if open_issues.keys() - ids:
+        raise ValueError(f"上期未结束事项缺少复核：{sorted(open_issues.keys() - ids)}")
+    for issue in analysis.tracking:
+        if issue.id in open_issues and issue.original_view != open_issues[issue.id]["original_view"]:
+            raise ValueError(f"请保留原判断，将变化写在本期进展：{issue.title}")
+        if issue.status != "结束跟踪" and not issue.next_check.strip():
+            raise ValueError(f"请补充下一次验证条件：{issue.title}")
+    for item in [*analysis.findings, *analysis.outside, *analysis.deferred, *analysis.tracking]:
         if set(item.evidence) - analysis.evidence.keys():
             raise ValueError(f"证据引用不存在：{item.title}")
     for finding in analysis.findings:
@@ -188,20 +292,35 @@ def _validate_analysis(cutoff_day: date, snapshot: dict, analysis: Analysis) -> 
             raise ValueError(f"候选标的不在本期持仓中：{candidate.title}")
 
 
-def publish(cutoff_day: date, analysis: Analysis, *, keep_snapshot: bool = False) -> None:
+def publish(
+    cutoff_day: date, analysis: Analysis, *, keep_snapshot: bool = False, check_only: bool = False
+) -> None:
     snapshot = None if keep_snapshot else scan_week(cutoff_day)
     published_at = datetime.now(SHANGHAI).isoformat(timespec="seconds")
     with weekly.archive() as conn:
         _ensure_diagnosis_archive(conn)
+        conn.execute("BEGIN" if check_only else "BEGIN IMMEDIATE")
+        row = conn.execute("SELECT payload FROM diagnosis_editions WHERE cutoff = ?", (cutoff_day.isoformat(),)).fetchone()
         if keep_snapshot:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT payload FROM diagnosis_editions WHERE cutoff = ?", (cutoff_day.isoformat(),)).fetchone()
             if row is None:
                 raise ValueError("找不到要修订的周报")
             snapshot = json.loads(row[0])["snapshot"]
-        _validate_analysis(cutoff_day, snapshot, analysis)
+        _validate_analysis(cutoff_day, snapshot, analysis, _previous(conn, cutoff_day))
         payload = {"snapshot": snapshot, "analysis": analysis.model_dump(mode="json")}
         encoded = json.dumps(payload, ensure_ascii=False, default=str, sort_keys=True)
+        if row and row[0] == encoded:
+            return
+        if row and not keep_snapshot:
+            raise ValueError("本期已归档。如需修订正文，请使用 --keep-snapshot")
+        if check_only:
+            return
+        if conn.execute("SELECT 1 FROM diagnosis_editions LIMIT 1").fetchone():
+            path = storage.DB_FILE.with_suffix(".research.db")
+            backups = path.parent / "backups"
+            backups.mkdir(exist_ok=True)
+            stamp = datetime.now(SHANGHAI).strftime("%Y%m%d-%H%M%S-%f")
+            with sqlite3.connect(path) as source, sqlite3.connect(backups / f"{path.stem}-{stamp}.db") as backup:
+                source.backup(backup)
         conn.execute(
             """INSERT INTO diagnosis_editions (cutoff, payload, published_at)
                VALUES (?, ?, ?)

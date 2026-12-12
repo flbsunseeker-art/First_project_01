@@ -44,6 +44,7 @@
 
 ## Workflow
 
+- 用户主动要求生成、复盘或修订投资诊断周报时，读取并使用项目技能 `.agents/skills/stockpilot-diagnosis/SKILL.md`。研究视角供参考，保持自主选题，按实际证据与用户反馈校正。
 - 需求来源以 `docs/PRD.md` 为准。
 - 视觉和响应式方向以 `docs/DESIGN.md` 为准。
 - 技术架构以 `docs/ARCHITECTURE.md` 为准。
